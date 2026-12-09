@@ -563,7 +563,7 @@ func (a *app) xmEnsureActiveLoaded() {
 	case xmRootCategory:
 		a.xmEnsureCategoryLoaded()
 	case xmRootRank:
-		a.xmEnsureRankLoaded()
+		a.xmEnsureRankLoaded(false)
 	case xmRootSub:
 		a.xmEnsureSubLoaded(false)
 	}
@@ -612,7 +612,7 @@ func (a *app) xmSelectRoot(root xmRootKind) {
 			x.catAlbums.reset()
 			a.xmLoadCategoryAlbums(true)
 		case xmRootRank:
-			a.xmLoadRankAlbums(true)
+			a.xmEnsureRankLoaded(true)
 		case xmRootSub:
 			a.xmEnsureSubLoaded(true)
 		}
@@ -849,12 +849,15 @@ func (a *app) xmLoadCategoryAlbums(reset bool) {
 	}()
 }
 
-func (a *app) xmEnsureRankLoaded() {
+func (a *app) xmEnsureRankLoaded(force bool) {
 	x := a.xm
 	if x == nil || x.svc == nil {
 		return
 	}
-	if !x.boardsLoaded && !x.boardsLoading {
+	if len(x.boards) == 0 {
+		if x.boardsLoading || (!force && (x.boardsLoaded || x.boardsErr != "")) {
+			return
+		}
 		x.boardsLoading = true
 		x.boardsErr = ""
 		svc := x.svc
@@ -873,6 +876,7 @@ func (a *app) xmEnsureRankLoaded() {
 				}
 				x.boardsLoaded = true
 				x.boards = boards
+				x.rankLoaded = len(boards) == 0
 				if x.boardIdx >= len(boards) {
 					x.boardIdx = 0
 				}
@@ -881,8 +885,8 @@ func (a *app) xmEnsureRankLoaded() {
 		}()
 		return
 	}
-	if !x.rankLoaded && !x.rankLoading && x.rankErr == "" && len(x.boards) > 0 {
-		a.xmLoadRankAlbums(false)
+	if force || (!x.rankLoaded && x.rankErr == "") {
+		a.xmLoadRankAlbums(force)
 	}
 }
 
@@ -2819,12 +2823,12 @@ func (a *app) xmRankView(c *ui.Context, x *xmApp) {
 		ui.Text(c, tl("热门榜单")).FontSize(20).FontWeight(700).TextColor(pal.strong).SingleLine()
 		ui.Spacer(c)
 		if refreshIconButton(c.Key("xm-rank-refresh"), 14, pal.muted, "刷新榜单").Clicked() {
-			a.xmLoadRankAlbums(true)
+			a.xmEnsureRankLoaded(true)
 		}
 	})
 
 	if len(x.boards) > 0 {
-		ui.Row(c.Key("xm-rank-pills")).Padding(2, inset+barGutter, 10, inset).Gap(6).Wrap().Children(func() {
+		ui.ScrollHorizontal(c.Key("xm-rank-pills")).Height(42+barGutter).Padding(6, inset+barGutter, barGutter, inset).Gap(6).AlignItems(ui.Center).Children(func() {
 			for i, bd := range x.boards {
 				idx := i
 				title := xmFirstNonEmpty(bd.Title, bd.ID)
@@ -2856,11 +2860,7 @@ func (a *app) xmRankView(c *ui.Context, x *xmApp) {
 		if row == nRows {
 			errMsg := xmFirstNonEmpty(x.rankErr, x.boardsErr)
 			a.fqListFooter(c, "xm-rank", x.rankLoading || x.boardsLoading, x.rankLoaded, len(x.rankAlbums), false, errMsg, "暂无榜单数据", nil, func() {
-				if !x.boardsLoaded {
-					a.xmEnsureRankLoaded()
-				} else {
-					a.xmLoadRankAlbums(true)
-				}
+				a.xmEnsureRankLoaded(true)
 			})
 			return
 		}
