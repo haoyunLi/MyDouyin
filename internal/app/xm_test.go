@@ -867,6 +867,28 @@ func TestMyXimalayaBrowseDetailPlaybackPageAdvanceAndDrawers(t *testing.T) {
 	}
 }
 
+func TestMyXimalayaRefreshEmptyRankBoards(t *testing.T) {
+	svc := newFakeXMService()
+	svc.boards = nil
+	a, tt, _, _ := newXMTestApp(t, svc)
+	a.switchMode(modeXimalaya)
+	a.xmSelectRoot(xmRootRank)
+	waitXM(t, a, tt, "empty rank response", func() bool { return a.xm.boardsLoaded })
+
+	svc.mu.Lock()
+	for i := 1; i <= 100; i++ {
+		svc.boards = append(svc.boards, xm.RankBoard{TypeID: 14, ClusterID: i, Title: fmt.Sprintf("新品榜 · 分类%d", i)})
+	}
+	svc.mu.Unlock()
+	if err := tt.Click("刷新榜单"); err != nil {
+		t.Fatal(err)
+	}
+	waitXM(t, a, tt, "rank albums after refresh", func() bool { return len(a.xm.rankAlbums) > 0 })
+	if !tt.HasText("#1") {
+		t.Fatal("rank filters pushed the first album out of view")
+	}
+}
+
 func TestMyXimalayaSubscriptionAuthAndHubResume(t *testing.T) {
 	a, tt, svc, tracker := newXMTestApp(t, nil)
 	a.switchMode(modeXimalaya)
