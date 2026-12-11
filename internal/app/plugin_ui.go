@@ -198,11 +198,7 @@ func (a *app) pluginView(c *ui.Context) {
 		a.mainVideo.background(c, pal.bg)
 		if a.theater && a.pluginPlaying() {
 			ui.Row(c.Key(prefix + "-theater-row")).Fill().AlignItems(ui.Stretch).Children(func() {
-				if p.id == xhsPluginID {
-					a.pluginStage(c, p, p.player, false)
-				} else {
-					a.pluginPlayerView(c, p, p.top())
-				}
+				a.pluginPlayerView(c, p, p.top())
 			})
 			return
 		}
@@ -211,33 +207,8 @@ func (a *app) pluginView(c *ui.Context) {
 		ui.Column(c.Key(prefix + "-shell")).Fill().Children(func() {
 			a.pluginTopBar(c, p)
 			ui.Column(c.Key(prefix + "-main-body")).Grow(1).MinHeight(0).PaddingStart(a.pageLeft()).Children(func() {
-				if p.xhsNativeSocial() {
-					a.xhsLiveContent(c, p)
-					return
-				}
-				if p.xhsWebEnabled() {
-					if p.xhsNativeDiscoveryEnabled() && !p.xhsDiscovery.initialized && !p.xhsDiscovery.webOnly && p.root == pluginRootHome && !p.xhsAccountFeed.open && p.xhsWeb.target == "" && (p.xhsWeb.action == "" || p.xhsWeb.action == "discover") {
-						a.xhsStartDiscovery(p, false)
-					}
-					if p.xhsDiscovery.open {
-						a.xhsDiscoveryView(c, p)
-					} else if p.xhsAccountFeed.open {
-						a.xhsAccountFeedView(c, p)
-					} else {
-						a.xhsWebContent(c, p)
-					}
-					return
-				}
 				if top := p.top(); top != nil {
-					if p.id == xhsPluginID && (top.kind == pluginPagePlayer || top.kind == pluginPageNote) {
-						a.xhsItemView(c, p, top)
-						return
-					}
 					switch top.kind {
-					case pluginPageXHSCover:
-						a.xhsCoverPreview(c, p, top)
-					case pluginPageXHSProfile:
-						a.xhsProfileView(c, p, top)
 					case pluginPageSearch:
 						a.pluginSearchView(c, p, top)
 					case pluginPagePlayer:
@@ -246,12 +217,6 @@ func (a *app) pluginView(c *ui.Context) {
 					return
 				}
 				switch p.root {
-				case pluginRootXHSFollowing:
-					a.xhsFollowingView(c, p)
-				case pluginRootXHSVideos:
-					a.xhsVideosView(c, p)
-				case pluginRootXHSMine:
-					a.xhsMineView(c, p)
 				case pluginRootCatalog:
 					a.pluginCatalogView(c, p)
 				case pluginRootShortDrama:
@@ -265,6 +230,7 @@ func (a *app) pluginView(c *ui.Context) {
 				}
 			})
 		})
+		a.renderDockBackToTop(c)
 	})
 }
 
@@ -279,17 +245,10 @@ func (a *app) pluginDock(c *ui.Context, p *pluginApp, winH float32) {
 	for _, root := range p.availableRoots() {
 		switch root {
 		case pluginRootHome:
-			label := onOff(p.id == xhsPluginID, "发现", "推荐")
-			items = append(items, pluginDockItem{key: "home", icon: iconCompass, label: label, root: pluginRootHome})
+			items = append(items, pluginDockItem{key: "home", icon: iconCompass, label: "推荐", root: pluginRootHome})
 		case pluginRootCatalog:
 			catLbl := onOff(isRadioPlugin(p), "电台库", "影视库")
 			items = append(items, pluginDockItem{key: "catalog", icon: iconGrid, label: catLbl, root: pluginRootCatalog})
-		case pluginRootXHSFollowing:
-			items = append(items, pluginDockItem{key: "following", icon: iconFollow, label: "关注", root: root})
-		case pluginRootXHSVideos:
-			items = append(items, pluginDockItem{key: "videos", icon: iconPlay, label: "视频", root: root})
-		case pluginRootXHSMine:
-			items = append(items, pluginDockItem{key: "mine", icon: iconUser, label: "我的", root: root})
 		case pluginRootShortDrama:
 			items = append(items, pluginDockItem{key: "short", icon: iconDrama, label: "短剧", root: pluginRootShortDrama})
 		case pluginRootCalendar:
@@ -307,11 +266,8 @@ func (a *app) pluginDock(c *ui.Context, p *pluginApp, winH float32) {
 		}
 		ui.Box(c.Key(prefix+"-div-hist")).Height(1).Margin(2, 10).Background(pal.hairline)
 		for _, it := range items {
-			on := p.root == it.root && (len(p.stack) == 0 || p.id == xhsPluginID)
+			on := len(p.stack) == 0 && p.root == it.root
 			if dockRow(c, prefix+":"+it.key, it.icon, it.label, on, pal.accent, look, "") {
-				if on && p.id == xhsPluginID && !p.xhsWebEnabled() && it.root == pluginRootHome {
-					a.pluginLoadHomeFor(p, false)
-				}
 				a.pluginSelectRootFor(p, it.root)
 			}
 		}
@@ -319,12 +275,7 @@ func (a *app) pluginDock(c *ui.Context, p *pluginApp, winH float32) {
 }
 
 func (a *app) pluginTopBar(c *ui.Context, p *pluginApp) {
-	if p.xhsWebEnabled() {
-		a.xhsBrowserBar(c, p)
-		return
-	}
 	prefix := "pl-" + p.id
-	canSearch := p.hasCap(plugin.CapSearch)
 	ui.Row(c.Key(prefix+"-topbar")).Height(topBarHeight).Padding(0, 8, 0, brandBarLeft()).Gap(4).AlignItems(ui.Center).DragWindow().Children(func() {
 		a.topLeft(c, prefix+"-top-left", func() {
 			if top := p.top(); top != nil {
@@ -339,7 +290,7 @@ func (a *app) pluginTopBar(c *ui.Context, p *pluginApp) {
 			}
 		})
 
-		if !canSearch && !p.hasCap(plugin.CapAISearch) {
+		if !p.hasCap(plugin.CapSearch) && !p.hasCap(plugin.CapAISearch) {
 			return
 		}
 
@@ -359,7 +310,7 @@ func (a *app) pluginTopBar(c *ui.Context, p *pluginApp) {
 			in := ui.TextInputBase(c.Key(prefix+"-search"), &p.searchQuery).Bind(&p.searchBox).Grow(1).MinWidth(0).
 				Placeholder(tl(p.searchPlaceholder())).FontSize(13.5).Label(tl(searchLbl))
 			if in.Submitted() {
-				if canSearch {
+				if p.hasCap(plugin.CapSearch) {
 					a.pluginSearchFor(p, p.searchQuery)
 				} else if p.hasCap(plugin.CapAISearch) {
 					a.pluginRunAISearchFor(p, p.searchQuery)
@@ -378,7 +329,7 @@ func (a *app) pluginTopBar(c *ui.Context, p *pluginApp) {
 					}
 				}
 			}
-			if canSearch {
+			if p.hasCap(plugin.CapSearch) {
 				ui.Box(c).Width(1).Height(16).Background(pal.hairline)
 				goBtn := ui.ButtonBase(c.Key(prefix + "-go")).Height(28).PaddingX(10).Gap(4).Radius(7).
 					AlignItems(ui.Center).FocusRing(false).Label(tl("搜索按钮"))
@@ -416,35 +367,6 @@ func (a *app) pluginTopBar(c *ui.Context, p *pluginApp) {
 
 func (a *app) pluginTopRight(c *ui.Context, nameW float32) {
 	p := a.activePlugin()
-	if p.xhsWebEnabled() {
-		w, _ := a.roomSize(c)
-		who := p.xhsWeb.account
-		label := "登录小红书"
-		caption := tl(onOff(w < 660, "登录", "登录 / 账号"))
-		if who.Status == "signedin" {
-			label = "我的小红书账号"
-			caption = pluginFirstNonEmpty(who.Name, tl("已登录"))
-		} else if who.Status != "guest" && a.win != nil {
-			label, caption = "小红书账号", tl("账号")
-		}
-		account := ui.ButtonBase(c.Key("xhs-web-login")).Height(32).PaddingX(12).Gap(6).Radius(16).AlignItems(ui.Center).FocusRing(false).Label(tl(label))
-		account.Background(onOff(account.Hovered(), pal.pillHoverBg, pal.pillBg)).Border(1, pal.pillBorder).Children(func() {
-			if who.Status == "signedin" && who.Avatar != "" && a.img != nil {
-				a.avatar(c, pal, who.Avatar, who.Name, 22)
-			} else {
-				ui.Icon(c, iconUser).Size(15, 15).TextColor(onOff(who.Status == "signedin", pal.accent, pal.muted))
-			}
-			rawText(c, caption).MaxWidth(nameW).FontSize(12.5).FontWeight(500).TextColor(pal.text).SingleLine()
-		})
-		if account.Clicked() {
-			if who.Status == "signedin" && xhsProfileID(who.SelfURL) != "" {
-				a.xhsWebSearch(p, who.SelfURL)
-			} else {
-				a.xhsWebNavigate(p, "login")
-			}
-		}
-		return
-	}
 	if p == nil || !p.hasCap(plugin.CapCookieAuth) {
 		return
 	}
@@ -707,10 +629,6 @@ func (a *app) pluginLoadMoreBtn(c *ui.Context, key string, loading, hasMore bool
 }
 
 func (a *app) pluginCardGrid(c *ui.Context, p *pluginApp, keyPrefix string, cards []plugin.CatalogCard, cols int, cardW float32) {
-	if p.id == xhsPluginID {
-		a.xhsGallery(c, p, keyPrefix, cards)
-		return
-	}
 	if cols <= 0 {
 		cols = 4
 	}
@@ -819,31 +737,24 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 	cardW := pluginPosterCardWidth(winW, inset, cols)
 	prefix := "pl-" + p.id
 
+	a.registerBackToTopScroll(&p.homeScroll)
 	ui.Scroll(c.Key(prefix+"-home-scroll")).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(22).
 		TrackScroll(&p.homeScroll).Children(func() {
 		ui.Row(c.Key(prefix + "-home-head")).AlignItems(ui.Center).Children(func() {
-			title := p.displayLabel() + "推荐"
 			sub := "热播影视精选与你的续看片单"
 			if isRadioPlugin(p) {
 				sub = "全球直播电台精选与最近收听"
-			} else if p.id == xhsPluginID {
-				title, sub = "发现笔记", ""
 			} else if p.hasCap(plugin.CapShortDrama) {
 				sub = "热播电影、剧集、动漫、短剧与你的续看片单"
 			}
 			ui.Column(c).Gap(2).Grow(1).Children(func() {
-				ui.Text(c, tl(title)).FontSize(20).FontWeight(700).TextColor(pal.strong)
-				if sub != "" {
-					ui.Text(c, tl(sub)).FontSize(12.5).TextColor(pal.muted)
-				}
+				ui.Text(c, tl(p.displayLabel()+"推荐")).FontSize(20).FontWeight(700).TextColor(pal.strong)
+				ui.Text(c, tl(sub)).FontSize(12.5).TextColor(pal.muted)
 			})
-			if p.id == xhsPluginID {
-				a.xhsPasteButton(c, p)
-			}
 			a.pluginRefreshBtn(c, prefix+"-home-refresh", p.homeLoading, func() { a.pluginLoadHomeFor(p, false) })
 		})
 
-		if p.hist != nil && p.id != xhsPluginID {
+		if p.hist != nil {
 			entries := p.hist.List()
 			if len(entries) > 0 {
 				a.pluginContinueWatchingRail(c, p, entries[:min(cols, len(entries))], cardW)
@@ -854,9 +765,6 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 
 		if p.homeLoading && len(p.homeSections) == 0 {
 			loadMsg := onOff(isRadioPlugin(p), "正在加载推荐电台…", "正在加载推荐片单…")
-			if p.id == xhsPluginID {
-				loadMsg = "正在加载笔记…"
-			}
 			ui.Text(c, tl(loadMsg)).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
 			return
 		}
@@ -867,14 +775,12 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 
 		for idx, sec := range p.homeSections {
 			ui.Column(c.Key(fmt.Sprintf("%s-home-sec:%d:%s", prefix, idx, sec.ID))).Gap(12).Children(func() {
-				if p.id != xhsPluginID {
-					ui.Column(c).Gap(2).Children(func() {
-						rawText(c, pluginFirstNonEmpty(sec.Title, sec.ID)).FontSize(16.5).FontWeight(700).TextColor(pal.strong)
-						if strings.TrimSpace(sec.Subtitle) != "" {
-							rawText(c, sec.Subtitle).FontSize(12).TextColor(pal.muted)
-						}
-					})
-				}
+				ui.Column(c).Gap(2).Children(func() {
+					rawText(c, pluginFirstNonEmpty(sec.Title, sec.ID)).FontSize(16.5).FontWeight(700).TextColor(pal.strong)
+					if strings.TrimSpace(sec.Subtitle) != "" {
+						rawText(c, sec.Subtitle).FontSize(12).TextColor(pal.muted)
+					}
+				})
 				a.pluginCardGrid(c, p, fmt.Sprintf("%s-sec-grid:%d", prefix, idx), sec.Cards, cols, cardW)
 			})
 		}
@@ -886,9 +792,6 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 func (a *app) pluginContinueWatchingRail(c *ui.Context, p *pluginApp, entries []plugin.HistoryEntry, cardW float32) {
 	prefix := "pl-" + p.id
 	railTitle := onOff(isRadioPlugin(p), "最近收听", "继续观看")
-	if p.id == xhsPluginID {
-		railTitle = "最近浏览"
-	}
 	ui.Column(c.Key(prefix + "-continue-rail")).Gap(10).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, tl(railTitle)).FontSize(16.5).FontWeight(700).TextColor(pal.strong).Grow(1)
@@ -902,8 +805,8 @@ func (a *app) pluginContinueWatchingRail(c *ui.Context, p *pluginApp, entries []
 				hovered := wrap.Hovered()
 				wrap.Children(func() {
 					badge := e.EpisodeTitle
-					if e.EpisodeNum > 0 && (badge == "" || badge == fmt.Sprintf("第%d集", e.EpisodeNum)) {
-						badge = fmt.Sprintf(tl("第%d集"), e.EpisodeNum)
+					if badge == "" && e.EpisodeNum > 0 {
+						badge = fmt.Sprintf("第%d集", e.EpisodeNum)
 					}
 					if e.PositionSec > 0 {
 						badge = strings.TrimSpace(badge + " · " + clock(pluginSecDuration(e.PositionSec)))
@@ -942,54 +845,41 @@ func (a *app) pluginCatalogView(c *ui.Context, p *pluginApp) {
 	prefix := "pl-" + p.id
 	fgs := p.catalogFilterGroups()
 
+	a.registerBackToTopScroll(&p.catalog.scroll)
 	ui.Scroll(c.Key(prefix+"-catalog-scroll")).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(16).
 		TrackScroll(&p.catalog.scroll).Children(func() {
-		if p.id == xhsPluginID {
-			ui.Row(c.Key(prefix + "-library-head")).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl("笔记库")).FontSize(20).FontWeight(700).TextColor(pal.strong).Grow(1)
-				a.xhsPasteButton(c, p)
-				a.pluginRefreshBtn(c, prefix+"-cat-refresh", p.catalog.loading, func() { a.pluginLoadCatalogFor(p, false) })
-			})
-		} else {
-			ui.Column(c.Key(prefix+"-cat-filters")).Padding(14, 16).Gap(10).Radius(12).
-				Background(pal.raised).Border(1, pal.cardBorder).Children(func() {
-				for idx, fg := range fgs {
-					group := fg
-					curVal := p.catFilters[group.Key]
-					isLast := idx == len(fgs)-1
-					ui.Row(c.Key(fmt.Sprintf("%s-fg:%s", prefix, group.Key))).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-						ui.Text(c, tl(pluginFirstNonEmpty(group.Label, group.Key))).FontSize(12.5).FontWeight(600).TextColor(pal.faint).Margin(0, 4, 0, 0)
-						for _, opt := range group.Options {
-							o := opt
-							if a.pluginPill(c, fmt.Sprintf("%s-fopt:%s:%s", prefix, group.Key, o.Value), o.Label, curVal == o.Value) && curVal != o.Value {
-								p.catFilters[group.Key] = o.Value
-								a.pluginLoadCatalogFor(p, false)
-							}
+		ui.Column(c.Key(prefix+"-cat-filters")).Padding(14, 16).Gap(10).Radius(12).
+			Background(pal.raised).Border(1, pal.cardBorder).Children(func() {
+			for idx, fg := range fgs {
+				group := fg
+				curVal := p.catFilters[group.Key]
+				isLast := idx == len(fgs)-1
+				ui.Row(c.Key(fmt.Sprintf("%s-fg:%s", prefix, group.Key))).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Text(c, tl(pluginFirstNonEmpty(group.Label, group.Key))).FontSize(12.5).FontWeight(600).TextColor(pal.faint).Margin(0, 4, 0, 0)
+					for _, opt := range group.Options {
+						o := opt
+						if a.pluginPill(c, fmt.Sprintf("%s-fopt:%s:%s", prefix, group.Key, o.Value), o.Label, curVal == o.Value) && curVal != o.Value {
+							p.catFilters[group.Key] = o.Value
+							a.pluginLoadCatalogFor(p, false)
 						}
-						if isLast {
-							ui.Box(c).Grow(1)
-							a.pluginRefreshBtn(c, prefix+"-cat-refresh", p.catalog.loading, func() { a.pluginLoadCatalogFor(p, false) })
-						}
-					})
-				}
-			})
-		}
+					}
+					if isLast {
+						ui.Box(c).Grow(1)
+						a.pluginRefreshBtn(c, prefix+"-cat-refresh", p.catalog.loading, func() { a.pluginLoadCatalogFor(p, false) })
+					}
+				})
+			}
+		})
 
 		a.pluginErrorBanner(c, prefix+":catalog", p.catalog.err, func() { a.pluginLoadCatalogFor(p, false) })
 
 		if p.catalog.loading && len(p.catalog.items) == 0 {
 			loadMsg := onOff(isRadioPlugin(p), "正在检索电台库…", "正在检索影视库…")
-			if p.id == xhsPluginID {
-				loadMsg = "正在加载笔记…"
-			}
 			ui.Text(c, tl(loadMsg)).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
 			return
 		}
 		if p.catalog.loaded && len(p.catalog.items) == 0 && p.catalog.err == "" {
 			emptyMsg := onOff(isRadioPlugin(p), "没有符合筛选条件的电台", "没有符合筛选条件的影视")
-			if p.id == xhsPluginID {
-				emptyMsg = "粘贴小红书分享链接，添加第一篇笔记。"
-			}
 			ui.Text(c, tl(emptyMsg)).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
 			return
 		}
@@ -1006,6 +896,7 @@ func (a *app) pluginShortDramaView(c *ui.Context, p *pluginApp) {
 	cardW := pluginPosterCardWidth(winW, inset, cols)
 	prefix := "pl-" + p.id
 
+	a.registerBackToTopScroll(&p.shortScroll)
 	ui.Scroll(c.Key(prefix+"-short-scroll")).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(18).
 		TrackScroll(&p.shortScroll).Children(func() {
 		ui.Row(c.Key(prefix + "-short-head")).AlignItems(ui.Center).Gap(8).Children(func() {
@@ -1059,6 +950,7 @@ func (a *app) pluginCalendarView(c *ui.Context, p *pluginApp) {
 	cardW := pluginPosterCardWidth(winW, inset, cols)
 	prefix := "pl-" + p.id
 
+	a.registerBackToTopScroll(&p.calScroll)
 	ui.Scroll(c.Key(prefix+"-cal-scroll")).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(18).
 		TrackScroll(&p.calScroll).Children(func() {
 		ui.Column(c.Key(prefix+"-cal-filters")).Padding(14, 16).Gap(10).Radius(12).
@@ -1135,6 +1027,7 @@ func (a *app) pluginAISearchView(c *ui.Context, p *pluginApp) {
 	cardW := pluginPosterCardWidth(winW, inset, cols)
 	prefix := "pl-" + p.id
 
+	a.registerBackToTopScroll(&p.ai.scroll)
 	ui.Scroll(c.Key(prefix+"-ai-scroll")).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(18).
 		TrackScroll(&p.ai.scroll).Children(func() {
 		ui.Column(c.Key(prefix+"-ai-composer")).Padding(18, 20).Gap(12).Radius(14).
@@ -1234,16 +1127,15 @@ func (a *app) pluginSearchView(c *ui.Context, p *pluginApp, pg *pluginPage) {
 	prefix := "pl-" + p.id
 	hasAI := p.hasCap(plugin.CapAISearch)
 
+	a.registerBackToTopScroll(&l.scroll)
 	ui.Scroll(c.Key(prefix+"-search-scroll:"+pg.query)).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(16).
 		TrackScroll(&l.scroll).Children(func() {
 		ui.Row(c.Key(prefix + "-search-head")).AlignItems(ui.Center).Gap(10).Children(func() {
-			rawText(c, pg.title).FontSize(18.5).FontWeight(700).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
+			rawText(c, pg.query).FontSize(18.5).FontWeight(700).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
 			if l.loaded {
 				foundMsg := fmt.Sprintf("共找到 %d 部相关影视", len(l.items))
 				if isRadioPlugin(p) {
 					foundMsg = fmt.Sprintf("共找到 %d 个相关电台", len(l.items))
-				} else if p.id == xhsPluginID {
-					foundMsg = fmt.Sprintf(tl("%d 篇笔记"), len(l.items))
 				}
 				ui.Text(c, tl(foundMsg)).FontSize(12.5).TextColor(pal.muted)
 			}
@@ -1266,9 +1158,6 @@ func (a *app) pluginSearchView(c *ui.Context, p *pluginApp, pg *pluginPage) {
 
 		if l.loading && len(l.items) == 0 {
 			searchLoad := onOff(isRadioPlugin(p), "正在搜索电台库…", "正在搜索片库…")
-			if p.id == xhsPluginID {
-				searchLoad = "正在加载笔记…"
-			}
 			ui.Text(c, tl(searchLoad)).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
 			return
 		}
@@ -1276,8 +1165,6 @@ func (a *app) pluginSearchView(c *ui.Context, p *pluginApp, pg *pluginPage) {
 			emptyMsg := onOff(hasAI, "没有找到匹配的影视，可点击右上角「改用 AI 智能找片」试试剧情检索", "没有找到匹配的影视")
 			if isRadioPlugin(p) {
 				emptyMsg = "没有找到匹配的电台"
-			} else if p.id == xhsPluginID {
-				emptyMsg = "笔记库里没有匹配的笔记"
 			}
 			ui.Text(c, tl(emptyMsg)).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
 			return

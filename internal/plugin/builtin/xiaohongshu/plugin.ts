@@ -1,353 +1,373 @@
 declare const host: {
   config(): { baseUrl: string };
+  nowMillis(): number;
+  randomHex(bytes: number): string;
   kvGet(key: string): string | undefined;
   kvSet(key: string, value: string | null): void;
-  storageGet?(key: string): string | undefined;
-  storageSet?(key: string, value: string, expected?: string): boolean;
-};
-
-type Card = {
-  id: string;
-  title: string;
-  author_url?: string;
-  content_kind: "note" | "video" | "share" | "preview";
-  remarks: string;
-  description: string;
-  poster_url: string;
-  poster_aspect_ratio?: number;
-  playable: boolean;
 };
 
 const site = "https://www.rednote.com";
-const libraryLimit = 100;
-function decodeCards(value: string | undefined): Card[] {
-  if (!value) return [];
+const loginMessage = "小红书限制了这次访问，插件未获得读取权限。";
+
+type Card = {
+  id: string;
+  work_id?: string;
+  title: string;
+  remarks: string;
+  poster_url: string;
+  content_kind: "gallery" | "video";
+  playable: boolean;
+};
+
+function noteURL(raw: string): string {
   try {
-    const cards = JSON.parse(value);
-    return Array.isArray(cards) ? cards.filter(c => c && typeof c.title === "string" && noteURL(c.id)) : [];
-  } catch {
-    return [];
-  }
-}
-
-function storedNotes() {
-  return typeof host.storageGet === "function" ? host.storageGet("notes") : host.kvGet("notes");
-}
-
-function library(): Card[] {
-  return decodeCards(storedNotes());
-}
-
-function noteKey(id: string): string {
-  const path = new URL(id).pathname;
-  const match = /\/([0-9a-f]{24})\/?$/i.exec(path);
-  return match ? match[1].toLowerCase() : new URL(id).hostname + path;
-}
-
-function saveCard(card: Card) {
-  for (let attempt = 0; attempt < 12; attempt++) {
-    const previous = storedNotes();
-    const cards = [card, ...decodeCards(previous).filter(c => noteKey(c.id) !== noteKey(card.id))].slice(0, libraryLimit);
-    const value = JSON.stringify(cards);
-    if (typeof host.storageSet !== "function") {
-      host.kvSet("notes", value);
-      return;
-    }
-    if (host.storageSet("notes", value, previous)) return;
-  }
-  throw new Error("笔记库正在更新，请重试");
-}
-
-function noteURL(input: string): string {
-  try {
-    const url = new URL(input);
-    if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.port) return "";
-    const hostName = url.hostname.toLowerCase();
-    const path = url.pathname;
-    const short = /^(xhslink\.com|xhslink\.cn)$/.test(hostName) &&
-      /^\/(?:[ao]\/)?[A-Za-z0-9_-]+\/?$/.test(path);
-    const full = /^(?:www\.)?(xiaohongshu\.com|rednote\.com)$/.test(hostName) &&
-      /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:explore|discovery\/item|user\/profile\/[0-9a-f]{24})\/[0-9a-f]{24}\/?$/i.test(path);
-    if (!short && !full) return "";
-    url.protocol = "https:";
-    return url.toString();
+    const u = new URL(raw);
+    if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.port) return "";
+    if (u.hostname !== "www.rednote.com" ||
+        !/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:explore|discovery\/item|user\/profile\/[0-9a-f]{24})\/[0-9a-f]{24}\/?$/i.test(u.pathname)) return "";
+    u.protocol = "https:";
+    u.hash = "";
+    return u.toString();
   } catch {
     return "";
   }
 }
 
-// Profiles and notes have distinct paths. A nickname is display text, never an identifier.
-function profileURL(input: string, base?: string): string {
+function mediaURL(raw: string): string {
+  if (!raw || typeof raw !== "string") return "";
   try {
-    const url = base ? new URL(input, base) : new URL(input);
-    if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.port ||
-        !/^(?:www\.)?(xiaohongshu\.com|rednote\.com)$/.test(url.hostname) ||
-        !/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?user\/profile\/[0-9a-f]{24}\/?$/i.test(url.pathname)) return "";
-    url.protocol = "https:";
-    return url.toString();
-  } catch {
-    return "";
-  }
-}
-
-function shortProfileURL(input: string): string {
-  try {
-    const u = new URL(input);
+    const u = new URL(raw.startsWith("//") ? "https:" + raw : raw);
     if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.port ||
-        !/^(xhslink\.com|xhslink\.cn)$/.test(u.hostname) || !/^\/m\/[A-Za-z0-9_-]+\/?$/.test(u.pathname)) return "";
+        !/\.(xhscdn\.com|rednotecdn\.com|xiaohongshu\.com)$/.test(u.hostname)) return "";
     u.protocol = "https:";
     return u.toString();
-  } catch { return ""; }
-}
-
-function requestURL(id: string): string {
-  const base = (host.config().baseUrl || site).replace(/\/$/, "");
-  if (base === site) return id;
-  const url = new URL(id);
-  return base + url.pathname + url.search;
-}
-
-function textValue(value: string): string {
-  return value.replace(/&(#x[\da-f]+|#\d+|amp|apos|quot|lt|gt|nbsp);/gi, (all, key) => {
-    const named: Record<string,string> = { amp: "&", apos: "'", quot: '"', lt: "<", gt: ">", nbsp: " " };
-    if (key[0] !== "#") return named[key.toLowerCase()] || all;
-    const hex = key[1].toLowerCase() === "x";
-    const n = parseInt(key.slice(hex ? 2 : 1), hex ? 16 : 10);
-    return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : all;
-  }).trim();
-}
-
-// Parse standard schema.org video metadata supplied by publishers for link previews.
-function videoObject(html: string): any {
-  const scripts = /<script\b[^>]*\btype=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
-  let script;
-  while ((script = scripts.exec(html))) {
-    let root;
-    try { root = JSON.parse(script[1]); } catch { continue; }
-    const queue = Array.isArray(root) ? root.slice() : [root];
-    for (let i = 0; i < queue.length && i < 64; i++) {
-      const item = queue[i];
-      if (!item || typeof item !== "object") continue;
-      const type = item["@type"];
-      if ((type === "VideoObject" || (Array.isArray(type) && type.includes("VideoObject"))) &&
-          typeof item.contentUrl === "string") return item;
-      for (const child of [item["@graph"], item.video, item.mainEntity]) {
-        if (child) queue.push(...(Array.isArray(child) ? child : [child]));
-      }
-    }
-  }
-  return {};
-}
-
-function publicMetadata(html: string): Record<string, string> {
-  const head = html.split(/<\/head>/i, 1)[0];
-  const meta: Record<string, string> = {};
-  for (const tag of head.match(/<meta\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi) || []) {
-    const attrs: Record<string, string> = {};
-    const pattern = /\b(property|name|content)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))/gi;
-    let m;
-    while ((m = pattern.exec(tag))) attrs[m[1].toLowerCase()] = textValue(m[2] || m[3] || m[4] || "");
-    const key = (attrs.property || attrs.name || "").toLowerCase();
-    if (/^(og:|article:|author$|description$)/.test(key) && attrs.content && !meta[key]) meta[key] = attrs.content;
-  }
-  return meta;
-}
-
-function cdnURL(raw: string): string {
-  try {
-    const url = new URL(raw.startsWith("//") ? "https:" + raw : raw);
-    if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.port ||
-        !/\.(xhscdn\.com|rednotecdn\.com|xiaohongshu\.com)$/.test(url.hostname)) return "";
-    url.protocol = "https:";
-    return url.toString();
   } catch {
     return "";
   }
 }
 
-function fallback(id: string, caption: string): Card {
-  const known = library().find(c => noteKey(c.id) === noteKey(id)) || decodeCards(host.kvGet("feed")).find(c => noteKey(c.id) === noteKey(id));
-  if (known) return { ...known, id };
-  const slug = new URL(id).pathname.split("/").filter(Boolean).pop();
-  return { id, title: caption || "分享链接 · " + slug, content_kind: "share", remarks: "",
-    description: "", poster_url: "", playable: false };
-}
-
-async function readNote(id: string, caption = "") {
-  if (!noteURL(id)) throw new Error("请输入小红书笔记分享链接");
-  const previous = fallback(id, caption);
-  let card = previous;
-  let video = "";
-  try {
-    const response = await fetch(requestURL(id), { headers: { Accept: "text/html" } });
-    if (response.ok && !/\/website-login\/|\/login(?:[/?]|$)/i.test(response.url)) {
-      const html = await response.text();
-      const meta = publicMetadata(html);
-      const structured = videoObject(html);
-      const title = String(meta["og:title"] || structured.name || "").replace(/\s*[-|]\s*(小红书|rednote)\s*$/i, "").trim();
-      const candidate = cdnURL(meta["og:video:secure_url"] || meta["og:video:url"] ||
-        meta["og:video"] || structured.contentUrl || "");
-      if (candidate && (/\.(mp4|m3u8)(?:$|[?#])/i.test(candidate) ||
-          meta["og:video:type"] === "video/mp4" || structured.contentUrl === candidate)) video = candidate;
-      if ((title && !/^(小红书|rednote|登录|log in|sign in)$/i.test(title)) || video) {
-        const thumb = Array.isArray(structured.thumbnailUrl) ? structured.thumbnailUrl[0] : structured.thumbnailUrl;
-        const author = meta.author || meta["og:author"] || structured.author?.name || previous.remarks;
-        card = {
-          id, author_url: profileURL(structured.author?.url || meta["article:author"] || "", id) || previous.author_url,
-          title: (title || previous.title).slice(0, 220), remarks: String(author).slice(0, 100),
-          poster_url: cdnURL(meta["og:image:secure_url"] || meta["og:image"] || thumb || "") || previous.poster_url,
-          description: String(meta["og:description"] || meta.description || structured.description || "").slice(0, 1600),
-          content_kind: video || previous.playable ? "video" : "note", playable: !!video || previous.playable,
-        };
-      }
-    }
-  } catch {
-    // Keep the supplied share and caption when the public page has no usable preview.
+function photoURL(photo: any): string {
+  const options = photo?.infoList ?? photo?.info_list;
+  const originals = Array.isArray(options) ? options.filter(item =>
+    (item?.imageScene ?? item?.image_scene) === "WB_DFT").map(item => item.url) : [];
+  for (const raw of [photo?.urlDefault, photo?.url_default, ...originals, photo?.urlSizeLarge,
+    photo?.url_size_large, photo?.url, typeof photo === "string" ? photo : ""]) {
+    const url = mediaURL(raw);
+    if (url && !/_prv_|!.*_prv\b/i.test(url)) return url;
   }
-  return { card, video };
+  return "";
 }
 
-// Use only the same links, play badges, images and captions visible in the public index.
-function attr(tag: string, name: string): string {
-  const m = new RegExp("\\s" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", "i").exec(tag);
-  return m ? textValue(m[1] || m[2] || "") : "";
+function noteImages(note: any): any[] {
+  const items = note?.imageList ?? note?.image_list;
+  return Array.isArray(items) ? items : [];
 }
 
-function label(section: string, className: string): string {
-  const pattern = new RegExp("<(a|span)\\b[^>]*\\bclass=[\"']" + className + "[\"'][^>]*>([\\s\\S]*?)<\\/\\1>", "i");
-  const match = pattern.exec(section);
-  return match ? textValue(match[2].replace(/<[^>]*>/g, "")) : "";
+// Parse inert page data once. Never execute page JavaScript. Keep quoted
+// text intact when normalizing the site's serialized empty values.
+function pageState(html: string) {
+  const marker = html.indexOf("window.__INITIAL_STATE__");
+  if (marker < 0) return;
+  const start = html.indexOf("{", marker);
+  const end = html.indexOf("</script>", marker);
+  if (start < 0 || end < start) return;
+  const json = html.slice(start, end).trim().replace(/;$/, "");
+  const clean = json.replace(/"(?:[^"\\]|\\.)*"|\bundefined\b|\bnew (?:Set|Map)\(\[\]\)/g,
+    token => token[0] === '"' ? token : "null");
+  try { return JSON.parse(clean); } catch { return; }
 }
 
-function discoveryCards(html: string, ownerURL = ""): Card[] {
+function decode(text: string): string {
+  return text.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").trim();
+}
+
+async function page(url: string): Promise<string> {
+  const check = host.kvGet("accountCheck");
+  // A note can redirect to a full feed. Avoid downloading and parsing
+  // that unrelated page. Accept one canonical link for the same note.
+  const id = noteURL(url) && new URL(url).pathname.split("/").filter(Boolean).pop();
+  const headers = {Accept: "text/html"};
+  let response = await fetch(url, {headers, redirect: id ? "manual" : "follow"});
+  if (id && response.status >= 300 && response.status < 400) {
+    if (check !== host.kvGet("accountCheck")) throw new Error("账号状态已更新");
+    const target = new URL(response.headers.get("location") || "/", url);
+    if (/\/(?:website-login|login)(?:\/|$)/.test(target.pathname)) throw new Error(loginMessage);
+    const canonical = noteURL(target.href);
+    if (!canonical || canonical === url || target.pathname.split("/").filter(Boolean).pop() !== id) {
+      throw new Error("小红书未返回这篇笔记，请返回发现选择其他笔记");
+    }
+    response = await fetch(canonical, {headers, redirect: "manual"});
+  }
+  // A stale denial must not trigger search fallback on the new account.
+  if (check !== host.kvGet("accountCheck")) throw new Error("账号状态已更新");
+  if (response.status === 401 || response.status === 403 || /\/(?:website-login|login)(?:\/|[?#]|$)/.test(response.url)) {
+    throw new Error(loginMessage);
+  }
+  if (!response.ok) throw new Error("小红书请求失败（" + response.status + "）");
+  const body = await response.text();
+  if (check !== host.kvGet("accountCheck")) throw new Error("账号状态已更新");
+  return body;
+}
+
+// Use only the current account returned to this plugin's own request.
+// A visible browser login and the author of a feed card are not proof.
+function accountFromPage(user: any) {
+  if (user?.loggedIn === false) return {signed_in: false, is_guest: true};
+  const profile = user?.userInfo;
+  const id = typeof profile?.userId === "string" ? profile.userId.trim() : "";
+  if (user?.loggedIn !== true || !id) throw new Error("无法确认插件登录状态");
+  const nickname = profile.nickname || profile.nickName;
+  return {signed_in: true, user_id: id, nickname: typeof nickname === "string" ? nickname : ""};
+}
+
+export async function authStatus() {
+  const check = host.randomHex(12);
+  host.kvSet("accountCheck", check);
+  for (const key of ["feed", "firstPage", "recent", "pending"]) host.kvSet(key, null);
+  const html = await page(site + "/zh");
+  const state = pageState(html);
+  const account = accountFromPage(state?.user);
+  // Discovery and account status are in the very same response. Hand only
+  // the cards to the next home load, never HTML or a cached login verdict.
+  const cards = feedCards(html, "feed", state);
+  if (check !== host.kvGet("accountCheck")) throw new Error("账号状态已更新");
+  if (cards.length) {
+    host.kvSet("firstPage", JSON.stringify({cards, check, base: host.config().baseUrl, until: host.nowMillis() + 15000}));
+  }
+  return account;
+}
+
+function feedCards(html: string, section: "feed" | "search", state = pageState(html)): Card[] {
+  const rows = state?.[section]?.feeds;
+  if (!Array.isArray(rows)) return [];
+  const links = new Map<string,string>();
+  const anchors = html.match(/<a\b[^>]*\bhref=["'][^"']+["']/gi) || [];
+  for (const anchor of anchors) {
+    const match = /\bhref=["']([^"']*\/(?:explore|discovery\/item)\/([0-9a-f]{24})\/?(?:\?[^"']*)?)["']/i.exec(anchor);
+    if (!match) continue;
+    const [_, href, id] = match;
+    const prev = links.get(id);
+    if (prev && (prev.includes("xsec_token=") || !href.includes("xsec_token="))) continue;
+    const url = noteURL(decode(href.startsWith("/") ? site + href : href));
+    if (url && new URL(url).pathname.split("/").filter(Boolean).pop() === id) links.set(id, url);
+  }
   const cards: Card[] = [];
-  const blocks = /(<section\b[^>]*\bclass=["']note-item["'][^>]*>)([\s\S]*?)<\/section>/gi;
-  let item;
-  while ((item = blocks.exec(html)) && cards.length < 100) {
-    const block = item[2];
-    const width = Number(attr(item[1], "data-width"));
-    const height = Number(attr(item[1], "data-height"));
-    const anchor = /<a\b[^>]*\bclass=["']cover(?:\s+[^"']*)?["'][^>]*>/i.exec(block);
-    if (!anchor) continue;
-    const href = attr(anchor[0], "href");
-    let id = "";
-    try { id = noteURL(new URL(href, site).toString()); } catch { continue; }
-    if (!id && !ownerURL) continue;
-    const cover = /<img\b[^>]+>/i.exec(block);
-    const title = label(block, "title");
-    const author = label(block, "name");
-    const byline = /<a\b[^>]*\bclass=["']author["'][^>]*>/i.exec(block);
-    const authorURL = byline ? profileURL(attr(byline[0], "href"), site) : "";
-    if (ownerURL && authorURL && noteKey(authorURL) !== noteKey(ownerURL)) continue;
-    const playable = /\bclass=["']play-icon["']/.test(block);
-    cards.push({
-      id, author_url: authorURL || ownerURL || undefined, title: title || (author ? author + "的笔记" : "小红书笔记"), remarks: author,
-      poster_url: cover ? cdnURL(attr(cover[0], "src")) : "",
-      poster_aspect_ratio: width > 0 && height > 0 ? width / height : 0,
-      description: "", content_kind: !id ? "preview" : playable ? "video" : "note", playable: !!id && playable,
-    });
+  for (const row of rows) {
+    const note = row?.noteCard ?? row?.note_card;
+    const workID = row?.id || note?.noteId || note?.note_id;
+    const id = links.get(workID);
+    if (!id || !note) continue;
+    const playable = note.type === "video";
+    const author = note.user?.nickName || note.user?.nickname || "";
+    cards.push({id, work_id: workID, title: note.displayTitle || note.display_title || note.title || author || "小红书笔记",
+      remarks: author, poster_url: photoURL(note.cover) || photoURL(noteImages(note)[0]),
+      content_kind: playable ? "video" : "gallery", playable});
   }
   return cards;
 }
 
-export async function homeFeed() {
-  const base = (host.config().baseUrl || site).replace(/\/$/, "");
-  const response = await fetch(base + "/zh", { headers: { Accept: "text/html" } });
-  if (!response.ok) throw new Error("小红书发现页暂时无法加载");
-  const cards = discoveryCards(await response.text());
-  if (!cards.length) throw new Error("小红书暂未提供公开的发现内容");
-  host.kvSet("feed", JSON.stringify(cards));
-  return { sections: [{ id: "discovery", title: "发现", cards }], has_more: false };
+function savedFeed(): Card[] {
+  const saved = JSON.parse(host.kvGet("feed") || "null");
+  return saved && saved.check === host.kvGet("accountCheck") ? saved.cards : [];
 }
 
-// Both a server-rendered page and the desktop view's visible profile snapshot
-// use the same parser. The snapshot contains public profile and card markup only.
-function profilePage(html: string, requested: string, finalURL: string, page: number) {
-  const maxBytes = 3 * 1024 * 1024;
-  if (!html || html.length > maxBytes || (html.length > maxBytes / 3 &&
-      new TextEncoder().encode(html).length > maxBytes)) throw new Error("作者主页内容为空或过大");
-  const meta = publicMetadata(html);
-  const canonical = profileURL(meta["og:url"] || "");
-  const destination = profileURL(finalURL);
-  const url = profileURL(requested) || destination || canonical;
-  if (!url || (destination && noteKey(destination) !== noteKey(url)) ||
-      (meta["og:url"] && (!canonical || noteKey(canonical) !== noteKey(url))) ||
-      meta["og:type"]?.toLowerCase() !== "profile") throw new Error("小红书暂未提供这个作者的公开主页资料");
-  const name = (meta["og:title"] || "").replace(/\s*[-|]\s*(rednote|小红书)\s*$/i, "").trim();
-  if (!name) throw new Error("这个主页缺少公开的作者名称");
-  const image = /<img\b[^>]*\bclass=["']user-image["'][^>]*>/i.exec(html);
-  const profile = { id: noteKey(url), url, name, bio: meta["og:description"] || "",
-    avatar_url: cdnURL(meta["og:image:secure_url"] || "") || (image ? cdnURL(attr(image[0], "src")) : ""),
-    following: "", followers: "", likes: "" };
-  const stats = /<span\b[^>]*class=["']count["'][^>]*>([^<]*)<\/span>\s*(?:<!--[\s\S]*?-->\s*)*<span\b[^>]*>([^<]*)<\/span>/gi;
-  let stat;
-  while ((stat = stats.exec(html))) {
-    const value = textValue(stat[1]), label = textValue(stat[2]).toLowerCase();
-    if (["关注", "follow", "following"].includes(label)) profile.following = value;
-    else if (["粉丝", "followers"].includes(label)) profile.followers = value;
-    else if (["获赞与收藏", "likes and saves", "likes & saves"].includes(label)) profile.likes = value;
+async function discovery(append = false): Promise<Card[]> {
+  const check = host.kvGet("accountCheck");
+  const pending = host.kvGet("firstPage");
+  host.kvSet("firstPage", null);
+  const first = !append && pending ? JSON.parse(pending) : undefined;
+  const cards: Card[] = first && first.check === check && first.base === host.config().baseUrl && first.until >= host.nowMillis()
+    ? first.cards : feedCards(await page(site + "/zh"), "feed");
+  if (!cards.length) throw new Error("小红书暂未提供可浏览的发现内容");
+  // The public page rotates recommendations without a server-side cursor.
+  // Compare note IDs, since links to the same post can have different queries.
+  const previous = append ? savedFeed() : [];
+  const seen = new Set(previous.map(c => c.work_id));
+  const fresh = cards.filter(card => {
+    if (seen.has(card.work_id)) return false;
+    seen.add(card.work_id);
+    return true;
+  });
+  if (fresh.length && check === host.kvGet("accountCheck")) {
+    host.kvSet("feed", JSON.stringify({check, cards: previous.concat(fresh).slice(-350)}));
   }
-  const cards = page === 1 ? discoveryCards(html, url) : [];
-  return { profile, cards, page, has_more: false };
+  return fresh;
 }
 
-async function browseAuthor(input: string, page: number) {
-  const url = profileURL(input) || shortProfileURL(input);
-  if (!url) throw new Error("请输入小红书作者主页链接");
-  const response = await fetch(requestURL(url), { headers: { Accept: "text/html" } });
-  if (!response.ok) throw new Error("作者主页暂时无法加载");
-  return profilePage(await response.text(), url, response.url || "", page);
+export async function homeFeed(cursor: string) {
+  const cards = await discovery(!!cursor);
+  if (!cards.length) return {sections: [], has_more: false};
+  return {sections: [{id: "discovery-" + cards[0].work_id, title: "发现", cards}],
+    next_cursor: cards[cards.length - 1].work_id, has_more: true};
 }
 
-export async function browseCatalog(q: { query?: string; kind?: string; page?: number; limit?: number; filters?: Record<string,string> }) {
-  const query = (q.query || "").trim();
-  const page = Math.max(1, q.page || 1);
-  const share = /https?:\/\/[^\s<>"'，。；！？「」【】]+/i.exec(query);
-  const link = share ? share[0].replace(/[)\]）】》」。，]+$/, "") : "";
-  if (q.kind === "author-page") {
-    if (!profileURL(link)) throw new Error("请输入小红书作者主页链接");
-    return profilePage(q.filters?.html || "", link, link, page);
+function metadata(html: string): Record<string,string[]> {
+  const data: Record<string,string[]> = {};
+  for (const tag of html.match(/<meta\b[^>]*>/gi) || []) {
+    const name = /\b(?:property|name)=["']([^"']+)["']/i.exec(tag)?.[1].toLowerCase();
+    const content = /\bcontent=(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    if (!name || !content || !/^(og:|author$|description$)/.test(name)) continue;
+    if (!data[name]) data[name] = [];
+    data[name].push(decode(content[1] || content[2] || ""));
   }
-  if (q.kind === "author" || (link && (profileURL(link) || shortProfileURL(link)))) return browseAuthor(link, page);
-  if (share) {
-    const id = noteURL(link);
-    if (!id) throw new Error("请输入小红书笔记分享链接");
-    if (page > 1) return { cards: [], page, has_more: false };
-    const caption = query.slice(0, share.index).trim().replace(/\s*复制(本条|这条).*$/, "").slice(0, 180);
-    const { card } = await readNote(id, caption);
-    saveCard(card);
-    return { cards: [card], page, has_more: false };
-  }
-  if (/^(?:[a-z][\w+.-]*:|\/\/)/i.test(query)) throw new Error("请输入小红书笔记分享链接");
-  let cards = library();
-  if (query) {
-    const seen = new Set(cards.map(c => noteKey(c.id)));
-    for (const c of decodeCards(host.kvGet("feed"))) {
-      if (!seen.has(noteKey(c.id))) cards.push(c);
+  return data;
+}
+
+function videoURL(note: any, meta: Record<string,string[]>): string {
+  // Some responses group renditions under opaque names. Prefer a complete
+  // MP4, then resolution. A single media segment is not a playable video.
+  const stream = note?.video?.media?.stream ?? note?.video?.stream;
+  let best = "", bestRank = -1, bestPixels = 0;
+  for (const lines of Object.values(stream || {})) {
+    if (!Array.isArray(lines)) continue;
+    for (const line of lines) {
+      const backups = line?.backupUrls ?? line?.backup_urls;
+      for (const raw of [line?.masterUrl, line?.master_url, ...(Array.isArray(backups) ? backups : [])]) {
+        const url = mediaURL(raw);
+        if (!url || /\.m4s(?:$|[?#])/i.test(url)) continue;
+        const rank = line.format === "mp4" || /\.mp4(?:$|[?#])/i.test(url) ? 1 : 0;
+        const pixels = Number(line.width) * Number(line.height) || 0;
+        if (rank > bestRank || (rank === bestRank && pixels > bestPixels)) {
+          best = url;
+          bestRank = rank;
+          bestPixels = pixels;
+        }
+        break;
+      }
     }
-    const needle = query.toLowerCase();
-    cards = cards.filter(c => [c.title, c.remarks, c.description].join(" ").toLowerCase().includes(needle));
   }
-  const limit = Math.max(1, Math.min(100, q.limit || 24));
-  const offset = (page - 1) * limit;
-  return { cards: cards.slice(offset, offset + limit), page, has_more: cards.length > offset + limit };
+  if (best) return best;
+  for (const key of ["og:video:secure_url", "og:video:url", "og:video"]) {
+    const url = mediaURL(meta[key]?.[0]);
+    if (url && (/\.(mp4|m3u8)(?:$|[?#])/.test(url) || meta["og:video:type"]?.[0] === "video/mp4")) return url;
+  }
+  return "";
+}
+
+// Only use the requested entry. A recommendation, preview or error page
+// may be returned with HTTP 200 as well.
+function selectNote(body: string, url: URL) {
+  const slug = url.pathname.split("/").filter(Boolean).pop()!;
+  const state = pageState(body);
+  const map = state?.note?.noteDetailMap ?? state?.noteDetailMap;
+  const note = map?.[slug]?.note;
+  if (!note && state?.feed?.feeds?.length) throw new Error("小红书返回了推荐页，请返回发现选择其他笔记");
+  if (!note || (note.noteId || note.note_id || slug) !== slug) {
+    throw new Error("小红书未返回所选笔记。");
+  }
+  return {note, meta: metadata(body)};
+}
+
+// Detail and playback run on separate JS workers. Share only one parsed
+// result for a short time. A cancelled worker cannot leave a permanent lock.
+async function readNote(id: string) {
+  const url = noteURL(id);
+  if (!url) throw new Error("请输入有效的 RedNote 笔记链接");
+  const check = host.kvGet("accountCheck");
+  const key = JSON.stringify([url, check]);
+  const until = host.nowMillis() + 6000;
+  for (;;) {
+    if (host.kvGet("accountCheck") !== check) throw new Error("账号状态已更新");
+    const cached = JSON.parse(host.kvGet("recent") || "null");
+    if (cached?.key === key && cached.until > host.nowMillis()) {
+      if (cached.error) throw new Error(cached.error);
+      return cached.value;
+    }
+    const pending = JSON.parse(host.kvGet("pending") || "null");
+    if (pending?.key !== key || pending.until <= host.nowMillis()) break;
+    if (host.nowMillis() >= until) throw new Error("笔记加载超时");
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  const owner = JSON.stringify({key, until, id: host.randomHex(8)});
+  host.kvSet("pending", owner);
+  try {
+    const value = await loadNote(url);
+    if (check !== host.kvGet("accountCheck")) throw new Error("账号状态已更新");
+    if (host.kvGet("pending") === owner)
+      host.kvSet("recent", JSON.stringify({key, until: host.nowMillis() + 30000, value}));
+    return value;
+  } catch (err) {
+    if (host.kvGet("pending") === owner) {
+      const error = err instanceof Error && err.message.startsWith("小红书") ? err.message : "笔记加载失败";
+      host.kvSet("recent", JSON.stringify({key, until: host.nowMillis() + 500, error}));
+    }
+    throw err;
+  } finally {
+    if (host.kvGet("pending") === owner) host.kvSet("pending", null);
+  }
+}
+
+async function loadNote(url: string) {
+  const html = await page(url);
+  const {note, meta} = selectNote(html, new URL(url));
+  const video = videoURL(note, meta);
+  const playable = note?.type === "video" || !!video;
+  const images = [];
+  if (!playable) {
+    for (const item of noteImages(note)) {
+      const src = photoURL(item);
+      if (src) images.push({url: src, width: Number(item.width) || 0, height: Number(item.height) || 0});
+    }
+    // A social preview can be a cropped cover or even the site's logo.
+    // Only count the ordered images returned for the selected note.
+    if (!images.length) throw new Error("小红书未返回这篇笔记的图文内容。");
+  }
+  const card: Card = {
+    id: url,
+    title: note?.title || meta["og:title"]?.[0]?.replace(/\s*[-|]\s*(小红书|rednote)\s*$/i, "") || "小红书笔记",
+    remarks: note?.user?.nickname || note?.user?.nickName || meta.author?.[0] || "",
+    poster_url: images[0]?.url || photoURL(noteImages(note)[0]) || photoURL({url: meta["og:image"]?.[0]}),
+    content_kind: playable ? "video" : "gallery", playable
+  };
+  const description = note?.desc || meta["og:description"]?.[0] || meta.description?.[0] || "";
+  return {card, description, images, video};
+}
+
+export async function browseCatalog(query: {query?: string; page?: number; limit?: number}) {
+  const q = (query.query || "").trim();
+  const pageNo = Math.max(1, query.page || 1);
+  const link = q.match(/https?:\/\/[^\s]+/i)?.[0];
+  if (link) {
+    const {card} = await readNote(link.replace(/[)）】。，]+$/, ""));
+    return {cards: pageNo === 1 ? [card] : [], page: pageNo, has_more: false};
+  }
+  const needle = q.toLowerCase();
+  let hits: Card[] = [];
+  if (q) {
+    try {
+      const html = await page(site + "/zh/search_result?keyword=" + encodeURIComponent(q));
+      hits = feedCards(html, "search");
+    } catch (err) {
+      if (!(err instanceof Error) || err.message !== loginMessage) throw err;
+    }
+  }
+  // Public search sometimes returns only a shell. Still allow filtering the visible feed.
+  if (!hits.length) {
+    const cards = savedFeed();
+    const feed = cards.length ? cards : await discovery();
+    hits = feed.filter(c => (c.title + " " + c.remarks).toLowerCase().includes(needle));
+  }
+  const limit = Math.max(1, Math.min(query.limit || 24, 100));
+  const start = (pageNo - 1) * limit;
+  return {cards: hits.slice(start, start + limit), page: pageNo, has_more: start + limit < hits.length};
 }
 
 export async function detail(id: string) {
-  const { card } = await readNote(id);
-  return { card, description: card.description, current_episode_count: card.playable ? 1 : 0,
-    total_episode_count: card.playable ? 1 : 0 };
+  const {card, description, images} = await readNote(id);
+  return {card, description, images};
 }
 
-export async function episodes(id: string, offset: number, limit: number) {
-  const { card } = await readNote(id);
-  const entries = card.playable && !offset ? [{ id, number: 1, title: card.title, token: id }] : [];
-  return { episodes: entries, offset, limit, total_count: card.playable ? 1 : 0, has_more: false };
+export function episodes(id: string, offset: number, limit: number) {
+  if (!noteURL(id)) throw new Error("无效的笔记链接");
+  const card = savedFeed().find(c => c.id === id);
+  const entries = card?.content_kind === "gallery" ? [] : [{id, token: id, number: 1, title: card?.title || "视频"}];
+  return {episodes: entries.slice(offset, offset + limit), offset, limit, total_count: entries.length, has_more: false};
 }
 
 export async function resolvePlayable(id: string) {
-  const { card, video } = await readNote(id);
-  if (!video) throw new Error("这条笔记没有公开的视频地址，请打开原文");
-  return { episode_id: id, episode_token: id, display_name: card.title, stream_url: video,
-    url_kind: /\.m3u8(?:$|[?#])/i.test(video) ? "m3u8" : "mp4", provider_id: "xiaohongshu" };
+  const {card, video} = await readNote(id);
+  if (!video) throw new Error("这条笔记暂未提供可播放的视频地址");
+  return {stream_url: video, url_kind: /\.m3u8(?:$|[?#])/.test(video) ? "m3u8" : "mp4",
+    display_name: card.title, episode_id: id, episode_token: id, provider_id: "xiaohongshu"};
 }

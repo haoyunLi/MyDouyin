@@ -266,10 +266,11 @@ type biliApp struct {
 	hotLoading    bool
 	hotFailed     bool // waits for a root re-click, not the next frame
 
-	// Active 16:9 video / PGC player controller
+	// Active 16:9 video / PGC player controller in the main window, plus
+	// independent video player windows opened in multi-window mode (#541).
 	player    *biliPlayer
-	immTopKey string
-	immTopAt  time.Time
+	windows   []*biliWindow
+	nextWinID uint64
 
 	// Authentication & QR login state
 	authChecked    bool
@@ -324,9 +325,20 @@ func (b *biliApp) initImages(a *app) {
 		im.cacheDir = filepath.Join(a.cacheDir, "bili-covers")
 	}
 	im.releasePixels = a.win != nil
-	im.keep, im.budget = galleryPictureKeep, galleryPictureBudget
+	im.keep, im.budget = biliPictureKeep, biliPictureBudget
 	b.img = im
 }
+
+// MyBili keeps more pictures than the other modes' default (keepPictures,
+// pictureBudget): its 首页 shows some 30 covers of 672x378, about 1 MB each,
+// which beyond the default would all go while a video's page shows, to be
+// decoded again, one after another, on the way back (#349). 40 MiB / 80 items
+// holds the full home grid plus a watch page's avatars and recommendations
+// without retaining 80 MiB of off-screen GPU textures.
+const (
+	biliPictureKeep   = 80
+	biliPictureBudget = 40 << 20
+)
 
 func (b *biliApp) top() *biliPage {
 	if b == nil || len(b.stack) == 0 {
@@ -997,6 +1009,7 @@ func (a *app) biliSearchWord(q string) {
 	if b == nil || strings.TrimSpace(q) == "" {
 		return
 	}
+	a.biliFocusMainForBrowse()
 	a.biliHidePlayer()
 	a.biliStopLive()
 	a.biliPushSearch(b, strings.TrimSpace(q))

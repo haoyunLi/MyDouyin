@@ -927,11 +927,154 @@ func TestMFServerNotFoundLogIncludesURLAndListenAddr(t *testing.T) {
 		"requests=0",
 		"system_proxy=(",
 		"locator_calls=",
+		"self_probe=(ok)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("log missing %q:\n%s", want, got)
 		}
 	}
+}
+
+// #572: When the first loopback listener is unreachable (e.g. blocked by a
+// local WFP driver or low-port rule), streamProxy must self-probe and fall back
+// to an alternate reachable loopback listener (high IPv4 port or IPv6 [::1]),
+// serving streams end-to-end and reporting diagnostics if all candidates fail.
+func TestStreamProxyLoopbackSelfProbeFallback(t *testing.T) {
+	t.Parallel()
+	payload := "loopback-fallback-stream-payload"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "clip.mp4", time.Now(), strings.NewReader(payload))
+	}))
+	defer upstream.Close()
+
+	t.Run("falls back to reachable candidate when first probe fails", func(t *testing.T) {
+		var listened []string
+		var probed []string
+		var opened []net.Listener
+		p := &streamProxy{
+			routes: make(map[string]*proxyRoute),
+			client: upstream.Client(),
+			listenFn: func(network, address string) (net.Listener, error) {
+				listened = append(listened, network+":"+address)
+				ln, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err == nil {
+					opened = append(opened, ln)
+				}
+				return ln, err
+			},
+			probeFn: func(addr string) error {
+				probed = append(probed, addr)
+				if len(probed) == 1 {
+					return errors.New("simulated loopback SynSent timeout")
+				}
+				return probeLoopbackProxy(addr, time.Second)
+			},
+		}
+		t.Cleanup(func() {
+			for _, ln := range opened {
+				_ = ln.Close()
+			}
+		})
+
+		pu, rel, err := p.register(context.Background(), upstream.URL+"/clip.mp4", nil, true)
+		if err != nil {
+			t.Fatalf("register after fallback: %v", err)
+		}
+		defer rel()
+
+		if len(listened) != 2 || len(probed) != 2 {
+			t.Fatalf("expected 2 listen/probe attempts, got listened=%v probed=%v", listened, probed)
+		}
+		if got := p.listenAddr(); got != probed[1] {
+			t.Fatalf("active addr = %q, want second candidate %q", got, probed[1])
+		}
+		if !strings.Contains(p.probeStatus(), "ok; startup=fallback=") {
+			t.Fatalf("unexpected probeStatus = %q", p.probeStatus())
+		}
+		if got := getText(t, pu); got != payload {
+			t.Fatalf("fallback stream payload = %q, want %q", got, payload)
+		}
+	})
+
+	t.Run("keeps first listener and records failure diagnostics when all candidates fail", func(t *testing.T) {
+		var opened []net.Listener
+		p := &streamProxy{
+			routes: make(map[string]*proxyRoute),
+			client: upstream.Client(),
+			listenFn: func(network, address string) (net.Listener, error) {
+				ln, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err == nil {
+					opened = append(opened, ln)
+				}
+				return ln, err
+			},
+			probeFn: func(addr string) error {
+				return errors.New("loopback blocked")
+			},
+		}
+		t.Cleanup(func() {
+			for _, ln := range opened {
+				_ = ln.Close()
+			}
+		})
+
+		if err := p.ensureStarted(); err != nil {
+			t.Fatalf("ensureStarted should keep first listener when probes fail: %v", err)
+		}
+		if p.listenAddr() == "<stopped>" {
+			t.Fatal("expected first listener address to remain active")
+		}
+		status := p.probeStatus()
+		if !strings.Contains(status, "loopback blocked") || !strings.Contains(status, "startup=failed(") {
+			t.Fatalf("probeStatus = %q, want failure diagnostics", status)
+		}
+	})
+
+	t.Run("IPv6 loopback candidate serves streams when available", func(t *testing.T) {
+		ln6, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback unavailable in this environment: %v", err)
+		}
+		_ = ln6.Close()
+
+		var opened []net.Listener
+		var attempts int
+		p := &streamProxy{
+			routes: make(map[string]*proxyRoute),
+			client: upstream.Client(),
+			listenFn: func(network, address string) (net.Listener, error) {
+				ln, err := net.Listen(network, address)
+				if err == nil {
+					opened = append(opened, ln)
+				}
+				return ln, err
+			},
+			probeFn: func(addr string) error {
+				attempts++
+				if attempts <= 2 {
+					return errors.New("ipv4 loopback blocked")
+				}
+				return probeLoopbackProxy(addr, time.Second)
+			},
+		}
+		t.Cleanup(func() {
+			for _, ln := range opened {
+				_ = ln.Close()
+			}
+		})
+
+		pu, rel, err := p.register(context.Background(), upstream.URL+"/clip.mp4", nil, true)
+		if err != nil {
+			t.Fatalf("register on IPv6 fallback: %v", err)
+		}
+		defer rel()
+		if !strings.HasPrefix(p.listenAddr(), "[::1]:") {
+			t.Fatalf("expected IPv6 loopback addr, got %q", p.listenAddr())
+		}
+		if got := getText(t, pu); got != payload {
+			t.Fatalf("IPv6 fallback stream payload = %q, want %q", got, payload)
+		}
+	})
 }
 
 // #408: a slow VOD stream actively trickle-feeding bytes must complete
@@ -1785,5 +1928,89 @@ func TestStreamProxyPreflightFallbackSources(t *testing.T) {
 				t.Fatalf("read fallback stream err=%v len=%d want=%d", err, len(got), len(payload))
 			}
 		})
+	}
+}
+
+func TestEncryptedHLSSegmentWithRandomSyncBytesNotTruncated(t *testing.T) {
+	t.Parallel()
+
+	ciphertext := make([]byte, 800)
+	for i := range ciphertext {
+		b := byte((i*73 + 19) & 0xFF)
+		if b == 0x47 {
+			b = 0x48
+		}
+		ciphertext[i] = b
+	}
+	ciphertext[40] = 0x47
+	ciphertext[40+tsPacketSize] = 0x47
+	ciphertext[40+2*tsPacketSize] = 0x47
+
+	keyBytes := []byte("0123456789abcdef")
+	playlist := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-KEY:METHOD=AES-128,URI=\"enc.key\"\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, playlist)
+		case "/enc.key":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(keyBytes)
+		case "/seg0.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write(ciphertext)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var teed atomic.Int32
+	pu, rel, err := localProxy.registerOptions(t.Context(), srv.URL+"/index.m3u8", StreamOptions{
+		Client: srv.Client(),
+		onSegmentAudio: func([]byte, string) {
+			teed.Add(1)
+		},
+	}, true)
+	if err != nil {
+		t.Fatalf("registerOptions: %v", err)
+	}
+	defer rel()
+
+	presp, err := http.Get(pu)
+	if err != nil {
+		t.Fatalf("GET rewritten playlist: %v", err)
+	}
+	pbody, _ := io.ReadAll(presp.Body)
+	presp.Body.Close()
+
+	var segURL string
+	for _, line := range strings.Split(string(pbody), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "http://") && strings.Contains(line, "/seg.ts") {
+			segURL = line
+			break
+		}
+	}
+	if segURL == "" {
+		t.Fatalf("rewritten playlist missing seg.ts URL:\n%s", string(pbody))
+	}
+
+	sresp, err := http.Get(segURL)
+	if err != nil {
+		t.Fatalf("GET seg.ts: %v", err)
+	}
+	got, _ := io.ReadAll(sresp.Body)
+	sresp.Body.Close()
+
+	if sresp.StatusCode != http.StatusOK {
+		t.Fatalf("GET seg.ts status = %d", sresp.StatusCode)
+	}
+	if len(got) != len(ciphertext) || !bytes.Equal(got, ciphertext) {
+		t.Fatalf("seg.ts length = %d (want %d), exact match = %v", len(got), len(ciphertext), bytes.Equal(got, ciphertext))
+	}
+	if teed.Load() != 0 {
+		t.Fatalf("encrypted seg.ts unexpectedly teed into onSegmentAudio %d times", teed.Load())
 	}
 }

@@ -691,6 +691,7 @@ func (a *app) biliLiveRoomGrid(c *ui.Context, b *biliApp, key string, l *biliLiv
 		return row
 	}
 
+	a.registerBackToTopList(&l.list)
 	ui.List(c.Key("bili-live-grid:"+key), &l.list, totalRows, func(row int) {
 		if row >= nRows-2 && l.hasMore && !l.loading && l.err == "" && onMore != nil {
 			onMore()
@@ -1176,13 +1177,12 @@ func (a *app) biliLiveSubtitleMenu(c *ui.Context, lp *biliLivePlayer) {
 			lp.qualityOpen, lp.volumeOpen, lp.dmSettingsOpen = false, false, false
 		}
 	}
-	key := lp.aiSubKey()
 	barMenu(c, "blive-subtitle-menu", btn, &lp.subtitleOpen, 184, func() {
 		if choice(c, "关闭字幕", !a.aiSub.on).Clicked() {
 			lp.subtitleOpen = false
-			a.setAISubEnabled(false, key)
+			a.setAISubEnabled(false)
 		}
-		a.aiSubMenuItems(c, "blive-sub", key, func() { lp.subtitleOpen = false }, nil)
+		a.aiSubMenuItems(c, "blive-sub", func() { lp.subtitleOpen = false }, nil)
 		a.subtitleSizeRow(c, "blive-sub-size")
 	})
 }

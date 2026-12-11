@@ -23,23 +23,22 @@ const (
 )
 
 const (
-	CapLocalStorage = "local_storage"
-	CapHome         = "home"
-	CapCatalog      = "catalog"
-	CapShortDrama   = "short_drama"
-	CapCalendar     = "calendar"
-	CapDetail       = "detail"
-	CapSearch       = "search"
-	CapSuggest      = "suggest"
-	CapDanmaku      = "danmaku"
-	CapAISearch     = "ai_search"
-	CapCookieAuth   = "cookie_auth"
+	CapHome       = "home"
+	CapCatalog    = "catalog"
+	CapShortDrama = "short_drama"
+	CapCalendar   = "calendar"
+	CapDetail     = "detail"
+	CapSearch     = "search"
+	CapSuggest    = "suggest"
+	CapDanmaku    = "danmaku"
+	CapAISearch   = "ai_search"
+	CapCookieAuth = "cookie_auth"
 )
 
 // RuntimeConfig configures network and persistence paths for one plugin instance.
 type RuntimeConfig struct {
 	BaseURL    string // optional override of Manifest.Network.BaseURL (e.g. httptest server)
-	ProfileDir string // directory for session, history and optional local storage ("" for in-memory)
+	ProfileDir string // directory holding <id>-session.json and <id>-history.json ("" for in-memory)
 	ProxyURL   string // optional outbound HTTP/SOCKS5 proxy URL
 	Direct     bool   // true bypasses ProxyURL and uses direct/system proxy
 }
@@ -90,7 +89,6 @@ type Manifest struct {
 	Aliases          []string       `json:"aliases,omitempty"`
 	Group            string         `json:"group,omitempty"`
 	AccentColor      string         `json:"accentColor,omitempty"`
-	DesktopView      string         `json:"desktopView,omitempty"`
 	IsVertical       bool           `json:"isVertical,omitempty"`
 	Entry            string         `json:"entry,omitempty"`
 	Icon             string         `json:"icon,omitempty"`
@@ -255,25 +253,23 @@ func (m Manifest) MatchOpen(text string) (itemID, rawURL, searchQuery string, ok
 }
 
 type CatalogCard struct {
-	ID                string   `json:"id"`
-	WorkID            string   `json:"work_id,omitempty"`
-	AuthorURL         string   `json:"author_url,omitempty"`
-	Title             string   `json:"title"`
-	ContentKind       string   `json:"content_kind,omitempty"`
-	Year              int      `json:"year,omitempty"`
-	Area              string   `json:"area,omitempty"`
-	Language          string   `json:"language,omitempty"`
-	Genres            []string `json:"genres,omitempty"`
-	Actors            []string `json:"actors,omitempty"`
-	Directors         []string `json:"directors,omitempty"`
-	PosterURL         string   `json:"poster_url,omitempty"`
-	PosterAspectRatio float64  `json:"poster_aspect_ratio,omitempty"`
-	BackdropURL       string   `json:"backdrop_url,omitempty"`
-	Remarks           string   `json:"remarks,omitempty"`
-	Description       string   `json:"description,omitempty"`
-	HeatValue         float64  `json:"heat_value,omitempty"`
-	Score             string   `json:"score,omitempty"`
-	Playable          bool     `json:"playable,omitempty"`
+	ID          string   `json:"id"`
+	WorkID      string   `json:"work_id,omitempty"`
+	Title       string   `json:"title"`
+	ContentKind string   `json:"content_kind,omitempty"`
+	Year        int      `json:"year,omitempty"`
+	Area        string   `json:"area,omitempty"`
+	Language    string   `json:"language,omitempty"`
+	Genres      []string `json:"genres,omitempty"`
+	Actors      []string `json:"actors,omitempty"`
+	Directors   []string `json:"directors,omitempty"`
+	PosterURL   string   `json:"poster_url,omitempty"`
+	BackdropURL string   `json:"backdrop_url,omitempty"`
+	Remarks     string   `json:"remarks,omitempty"`
+	Description string   `json:"description,omitempty"`
+	HeatValue   float64  `json:"heat_value,omitempty"`
+	Score       string   `json:"score,omitempty"`
+	Playable    bool     `json:"playable,omitempty"`
 }
 
 type FeedSection struct {
@@ -302,23 +298,10 @@ type BrowseQuery struct {
 	Filters map[string]string `json:"filters,omitempty"`
 }
 
-// AuthorProfile holds public profile information. Counts retain the precision reported by the site.
-type AuthorProfile struct {
-	ID        string `json:"id"`
-	URL       string `json:"url"`
-	Name      string `json:"name"`
-	AvatarURL string `json:"avatar_url,omitempty"`
-	Bio       string `json:"bio,omitempty"`
-	Following string `json:"following,omitempty"`
-	Followers string `json:"followers,omitempty"`
-	Likes     string `json:"likes,omitempty"`
-}
-
 type BrowsePage struct {
-	Profile *AuthorProfile `json:"profile,omitempty"`
-	Cards   []CatalogCard  `json:"cards"`
-	Page    int            `json:"page"`
-	HasMore bool           `json:"has_more"`
+	Cards   []CatalogCard `json:"cards"`
+	Page    int           `json:"page"`
+	HasMore bool          `json:"has_more"`
 }
 
 type Suggestion struct {
@@ -483,7 +466,6 @@ type AuthInfo struct {
 }
 
 type HistoryEntry struct {
-	AuthorURL    string    `json:"author_url,omitempty"`
 	VariantID    string    `json:"variant_id"`
 	Title        string    `json:"title"`
 	PosterURL    string    `json:"poster_url,omitempty"`

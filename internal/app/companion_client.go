@@ -1183,7 +1183,6 @@ func (a *app) importPCCompanionFilesWithCleanup(files []companion.File, ds pcCom
 	if touched.plugins && a.plugins != nil {
 		for id, p := range a.plugins {
 			a.pluginSuspend(id)
-			a.xhsWebDestroy(p)
 			if p != nil && p.hist != nil {
 				_ = p.hist.Flush()
 			}
@@ -1469,6 +1468,10 @@ func (a *app) clearPCFanqieSession() {
 	_ = store.Delete(fq.AuthSecretKey)
 	if a.fq != nil && a.fq.svc != nil {
 		_ = a.fq.svc.ClearAuth()
+		a.fq.reloadLocal()
+		if a.hg != nil {
+			a.hg.trackRev++
+		}
 	}
 }
 

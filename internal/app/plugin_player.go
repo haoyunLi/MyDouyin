@@ -258,6 +258,7 @@ func (a *app) openPluginResolvedStream(
 			attemptCtx, attemptCancel := context.WithTimeout(ctx, pluginLiveOpenAttemptTimeout)
 			attemptOpts := opts
 			attemptOpts.Client = cl
+			attemptOpts.FilterAds = false
 			var (
 				pl  players
 				err error
@@ -908,7 +909,6 @@ func (a *app) pluginCheckpointFor(p *pluginApp, force bool) {
 	if p.hist != nil && (isLive || pos > 0 || pl.currentEpisodeToken() != "") {
 		p.hist.Put(plugin.HistoryEntry{
 			VariantID:    pl.card.ID,
-			AuthorURL:    pl.card.AuthorURL,
 			Title:        title,
 			PosterURL:    poster,
 			ContentKind:  kind,
@@ -1053,15 +1053,7 @@ func (a *app) pluginPlayEpisodeFor(p *pluginApp, idx int) {
 }
 
 func (a *app) pluginOpenCardFor(p *pluginApp, card plugin.CatalogCard) {
-	if p.xhsWebEnabled() {
-		a.xhsWebSearch(p, card.ID)
-		return
-	}
 	if p == nil {
-		return
-	}
-	if p.id == xhsPluginID && xhsTextKind(card.ContentKind) {
-		a.xhsOpenNote(p, card)
 		return
 	}
 	if p.hist != nil && strings.TrimSpace(card.ID) != "" {
@@ -1083,19 +1075,13 @@ func (a *app) pluginOpenCardFor(p *pluginApp, card plugin.CatalogCard) {
 }
 
 func (a *app) pluginOpenHistoryEntryFor(p *pluginApp, e plugin.HistoryEntry) {
-	if p.xhsWebEnabled() {
-		a.xhsWebSearch(p, e.VariantID)
-		return
-	}
-	card := plugin.CatalogCard{ID: e.VariantID, Title: e.Title, PosterURL: e.PosterURL, ContentKind: e.ContentKind, Remarks: e.Remarks, AuthorURL: e.AuthorURL}
-	if p != nil && p.id == xhsPluginID {
-		a.xhsRestoreAuthor(p, &card)
-		if xhsTextKind(card.ContentKind) {
-			a.xhsOpenNote(p, card)
-			return
-		}
-	}
-	a.pluginOpenWorkWithEpisodeID(p, card, e.EpisodeID, e.EpisodeToken, e.EpisodeNum, e.ProviderID, pluginSecDuration(e.PositionSec))
+	a.pluginOpenWorkWithEpisodeID(p, plugin.CatalogCard{
+		ID:          e.VariantID,
+		Title:       e.Title,
+		PosterURL:   e.PosterURL,
+		ContentKind: e.ContentKind,
+		Remarks:     e.Remarks,
+	}, e.EpisodeID, e.EpisodeToken, e.EpisodeNum, e.ProviderID, pluginSecDuration(e.PositionSec))
 }
 
 func (a *app) pluginOpenShortDramaFor(p *pluginApp, it plugin.ShortDramaItem) {
@@ -1113,10 +1099,6 @@ func (a *app) pluginOpenShortDramaFor(p *pluginApp, it plugin.ShortDramaItem) {
 
 func (a *app) pluginHubOpen(id string, it hub.Item) {
 	p := a.ensurePlugin(id)
-	if p.xhsWebEnabled() {
-		a.xhsWebSearch(p, it.ID)
-		return
-	}
 	if p == nil {
 		return
 	}
@@ -1133,14 +1115,6 @@ func (a *app) pluginHubOpen(id string, it hub.Item) {
 	resume := it.Progress
 	if p.hist != nil {
 		if saved, ok := p.hist.Get(it.ID); ok {
-			if p.id == xhsPluginID {
-				card.AuthorURL = saved.AuthorURL
-				card.ContentKind = saved.ContentKind
-			}
-			if p.id == xhsPluginID && xhsTextKind(saved.ContentKind) {
-				a.pluginOpenHistoryEntryFor(p, saved)
-				return
-			}
 			if saved.ProviderID != "" {
 				prov = saved.ProviderID
 			}
@@ -1155,9 +1129,6 @@ func (a *app) pluginHubOpen(id string, it hub.Item) {
 				}
 			}
 		}
-	}
-	if p.id == xhsPluginID {
-		a.xhsRestoreAuthor(p, &card)
 	}
 	a.pluginOpenWorkWithEpisodeID(p, card, epID, epTok, epNum, prov, resume)
 }
@@ -1215,15 +1186,6 @@ func (a *app) pluginOpenWorkWithEpisodeID(p *pluginApp, card plugin.CatalogCard,
 		p.push(pg)
 	}
 	p.player = pl
-
-	if p.id == xhsPluginID && card.ContentKind == "video" && xhsSiteURL(card.ID) {
-		// Each RedNote video is one post; its public note URL is the playback token.
-		pl.episodes = []plugin.EpisodeItem{{ID: card.ID, Token: card.ID, Number: 1, Title: card.Title}}
-		pl.epIdx = 0
-		pl.detailLoaded = true
-		a.pluginResolveAndPlay(p, pl, card.ID, providerID, resume)
-		return
-	}
 
 	if pl.wantEpToken != "" {
 		if pl.wantEpID != "" && !a.dmOff && p.hasCap(plugin.CapDanmaku) {
@@ -1449,37 +1411,19 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 	native := a.win != nil && media.NativeAvailable
 	isAudioCard := pl.isAudioCard()
 	pref := strings.TrimSpace(preferredProviderID)
-	var noteJob *xhsStreamJob
-	if p.id == xhsPluginID && pl.card.ContentKind == "video" && xhsSiteURL(pl.card.ID) {
-		pl.status = "正在加载视频…"
-		if stream, ok := xhsLiveStream(p, pl.card); p.xhsNativeSocial() && ok {
-			noteJob = &xhsStreamJob{note: pl.card.ID, stream: stream, done: make(chan struct{})}
-			close(noteJob.done)
-		} else {
-			noteJob = a.xhsLookup(p, pl.card.ID)
-		}
-		xhsApplyAuthor(&pl.card, noteJob.authorURL, noteJob.author)
-	}
 
-	reusedNote := noteJob != nil && noteJob.ready()
 	go func() {
-		var stream plugin.ResolvedStream
-		var err error
-		if noteJob != nil {
-			stream, err = noteJob.wait(ctx)
-		} else {
-			rctx, rcancel := context.WithTimeout(ctx, pluginRequestTimeout)
-			stream, err = inst.ResolvePlayable(rctx, tok, pref)
-			if err == nil && len(stream.Lines) == 0 {
-				if epRes, rerr := inst.ResolveEpisode(rctx, tok); rerr == nil && len(epRes.Lines) > 0 {
-					stream.Lines = epRes.Lines
-					if stream.NextEpisodeToken == "" {
-						stream.NextEpisodeToken = epRes.NextEpisodeToken
-					}
+		rctx, rcancel := context.WithTimeout(ctx, pluginRequestTimeout)
+		stream, err := inst.ResolvePlayable(rctx, tok, pref)
+		if err == nil && len(stream.Lines) == 0 {
+			if epRes, rerr := inst.ResolveEpisode(rctx, tok); rerr == nil && len(epRes.Lines) > 0 {
+				stream.Lines = epRes.Lines
+				if stream.NextEpisodeToken == "" {
+					stream.NextEpisodeToken = epRes.NextEpisodeToken
 				}
 			}
-			rcancel()
 		}
+		rcancel()
 
 		var mediaPlayers players
 		if err == nil {
@@ -1488,8 +1432,9 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 			} else {
 				mc := inst.MediaClient()
 				opts := media.StreamOptions{
-					Headers: stream.Headers,
-					Client:  mc,
+					Headers:   stream.Headers,
+					Client:    mc,
+					FilterAds: !stream.IsLiveStream() && !isAudioCard,
 				}
 				mediaPlayers, err = a.openPluginResolvedStream(ctx, stream.StreamURL, stream.URLKind, stream.IsLiveStream(), isAudioCard, opts, native)
 				if err != nil && ctx.Err() == nil && len(stream.Lines) > 0 {
@@ -1543,7 +1488,9 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 						}
 						candKind := pluginFirstNonEmpty(cand.URLKind, stream.URLKind)
 						candLive := stream.IsLiveStream() || cand.IsLiveStream()
-						candPl, cerr := a.openPluginResolvedStream(ctx, cand.URL, candKind, candLive, isAudioCard, opts, native)
+						candOpts := opts
+						candOpts.FilterAds = !candLive && !isAudioCard
+						candPl, cerr := a.openPluginResolvedStream(ctx, cand.URL, candKind, candLive, isAudioCard, candOpts, native)
 						if cerr == nil {
 							mediaPlayers = candPl
 							err = nil
@@ -1584,15 +1531,6 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 			}
 			if err != nil {
 				mediaPlayers.close()
-				if noteJob != nil {
-					p.xhsStreams.discard(noteJob)
-					if reusedNote && !pl.autoRetried {
-						// A signed descriptor may expire before the short cache window.
-						pl.autoRetried = true
-						a.pluginResolveAndPlay(p, pl, tok, pref, resume)
-						return
-					}
-				}
 				pl.errMsg = err.Error()
 				return
 			}
@@ -1649,9 +1587,6 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 
 			if !a.dmOff && !pl.dmLoaded && !pl.dmLoading && p.hasCap(plugin.CapDanmaku) {
 				a.pluginEnsureDanmakuFor(p, pl)
-			}
-			if noteJob != nil {
-				a.xhsWarmNext(p)
 			}
 			a.pluginCheckpointFor(p, true)
 		})
@@ -1824,7 +1759,7 @@ func (a *app) pluginSelectLine(p *pluginApp, pl *pluginPlayer, line plugin.LineO
 			if rawURL == "" {
 				err = errors.New("未解析到有效视频流地址")
 			} else {
-				mediaPlayers, err = a.openPluginResolvedStream(ctx, rawURL, targetKind, targetLive, isAudioCard, media.StreamOptions{Headers: headers, Client: mc}, native)
+				mediaPlayers, err = a.openPluginResolvedStream(ctx, rawURL, targetKind, targetLive, isAudioCard, media.StreamOptions{Headers: headers, Client: mc, FilterAds: !targetLive && !isAudioCard}, native)
 			}
 		}
 
@@ -2166,7 +2101,7 @@ func (a *app) pluginHandoffFor(p *pluginApp) {
 	}
 	a.extHandoff(extStream{
 		url:   streamURL,
-		opts:  media.StreamOptions{Headers: pl.stream.Headers, Client: mc},
+		opts:  media.StreamOptions{Headers: pl.stream.Headers, Client: mc, FilterAds: !pl.isLive()},
 		title: title,
 		at:    pl.at(),
 	}, func() {
@@ -2635,12 +2570,8 @@ func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachF
 	}
 
 	box.Children(func() {
-		picture := ui.Box(c.Key(prefix + "-picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0)
-		input := a.videoInput(func() { a.pluginTogglePlayFor(p) })
-		if pg := p.top(); pg != nil && pg.feed != nil {
-			input = a.xhsFeedInput(p, pg.feed, input)
-		}
-		picture.HandleInput(input)
+		picture := ui.Box(c.Key(prefix + "-picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
+			HandleInput(a.videoInput(func() { a.pluginTogglePlayFor(p) }))
 
 		bounds := box.Bounds()
 		now := c.Now()
@@ -2962,7 +2893,7 @@ func (a *app) pluginControls(c *ui.Context, p *pluginApp, pl *pluginPlayer, at, 
 	winW, _ := a.roomSize(c)
 	fit := a.fitFor(c, pl.pl.vp, w, pluginPlayerBarBase, a.drawerPanel(&pl.drawerOpen, sideW(winW)))
 	show := fitBar(w-fit.width(), pluginPlayerBarBase, []float32{
-		pluginPlayerBarDrawer:     onOff(p.id == xhsPluginID, float32(0), 61),
+		pluginPlayerBarDrawer:     61,
 		pluginPlayerBarNav:        onOff(hasNav, float32(70), 0),
 		pluginPlayerBarDanmaku:    onOff(hasDM, float32(36), 0),
 		pluginPlayerBarLine:       onOff(hasLines, float32(96), 0),
@@ -3066,7 +2997,7 @@ func (a *app) pluginControls(c *ui.Context, p *pluginApp, pl *pluginPlayer, at, 
 			if iconButton(c.Key(prefix+"-full"), onOff(full, iconShrink, iconExpand), 16, white, onOff(full, "退出全屏", "全屏")).Clicked() {
 				a.toggleFullScreen()
 			}
-			if p.id != xhsPluginID && show[pluginPlayerBarDrawer] && chip(c.Key(prefix+"-drawer-toggle"), onOff(pl.drawerOpen, "收起栏", "展开栏"), pl.drawerOpen).Label(tl("切换侧栏")).Clicked() {
+			if show[pluginPlayerBarDrawer] && chip(c.Key(prefix+"-drawer-toggle"), onOff(pl.drawerOpen, "收起栏", "展开栏"), pl.drawerOpen).Label(tl("切换侧栏")).Clicked() {
 				pl.drawerOpen = !pl.drawerOpen
 			}
 		})
@@ -3206,13 +3137,12 @@ func (a *app) pluginSubtitleMenu(c *ui.Context, p *pluginApp, pl *pluginPlayer) 
 			pl.lineOpen, pl.speedOpen, pl.volumeOpen, pl.dmSettingsOpen = false, false, false, false
 		}
 	}
-	key := pl.aiSubKey()
 	barMenu(c, prefix+"-subtitle-menu", btn, &pl.subtitleOpen, 184, func() {
 		if choice(c, "关闭字幕", !a.aiSub.on).Clicked() {
 			pl.subtitleOpen = false
-			a.setAISubEnabled(false, key)
+			a.setAISubEnabled(false)
 		}
-		a.aiSubMenuItems(c, prefix+"-sub", key, func() { pl.subtitleOpen = false }, nil)
+		a.aiSubMenuItems(c, prefix+"-sub", func() { pl.subtitleOpen = false }, nil)
 		a.subtitleSizeRow(c, prefix+"-sub-size")
 	})
 }

@@ -10,6 +10,8 @@ import (
 
 	"douyin/internal/bili"
 	"douyin/internal/media"
+
+	"github.com/egoist/mygo/ui"
 )
 
 // #515: Bilibili left dock offers a direct 稍后再看 entry beside 历史 and 下载列表,
@@ -76,12 +78,99 @@ func TestBiliDockWatchLaterEntry(t *testing.T) {
 	}
 }
 
-// #516: in immersive stage mode, bili-stage extends to y = 0 so danmaku with
-// 占上方黑边 flies from the window's very top edge while the floating top bar
-// auto-hides during active playback and reappears on top hover or pause.
-func TestBiliImmersiveDanmakuTopEdge(t *testing.T) {
+// Immersive watch mode shares classic mode's full-width top bar and window theme
+// background, without floating a gradient overlay across the video stage or
+// crowding narrow-window controls.
+func TestBiliImmersiveTopBarAlignsWithClassic(t *testing.T) {
+	a, tt := newBiliPlayingApp(t, &stubBiliService{})
+	a.orbit.theme = "light"
+	bp := a.bili.player
+	bp.paused = true
+	bp.drawerOpen = true
+	bp.video.Title = "【原神】女皇主C伤害如何！辅助能进哪些队伍？"
+
+	tt.SetSize(1440, 820)
+	a.biliWatchLayout = ""
+	tt.Frame()
+	tt.Frame()
+
+	classicControls := []string{"返回", "下载列表", "切换深色主题", "设置"}
+	classicRects := make(map[string]ui.Rect, len(classicControls))
+	for _, label := range classicControls {
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("classic top bar control %q missing", label)
+		}
+		classicRects[label] = r
+	}
+	classicPillLeft, okL := tt.Find("经典布局")
+	classicPillRight, okR := tt.Find("沉浸布局")
+	if !okL || !okR {
+		t.Fatalf("classic layout toggle missing: classic=%v immersive=%v", okL, okR)
+	}
+
+	a.biliWatchLayout = "immersive"
+	tt.Frame()
+	tt.Frame()
+	immImg := tt.Image()
+	if immImg == nil {
+		t.Fatal("expected rendered image")
+	}
+
+	for _, label := range classicControls {
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("immersive top bar control %q missing", label)
+		}
+		if r != classicRects[label] {
+			t.Fatalf("immersive %q %+v != classic %+v", label, r, classicRects[label])
+		}
+	}
+	immPillLeft, okL := tt.Find("经典布局")
+	immPillRight, okR := tt.Find("沉浸布局")
+	if !okL || !okR {
+		t.Fatalf("immersive layout toggle missing: classic=%v immersive=%v", okL, okR)
+	}
+	if immPillLeft.X != classicPillLeft.X || immPillLeft.Y != classicPillLeft.Y || immPillRight.Y != classicPillRight.Y ||
+		immPillRight.X+immPillRight.W != classicPillRight.X+classicPillRight.W {
+		t.Fatalf("immersive layout toggle [%+v..%+v] misaligned with classic [%+v..%+v]", immPillLeft, immPillRight, classicPillLeft, classicPillRight)
+	}
+
+	// Light mode top bar keeps the clean light window background instead of a dark gradient over video.
+	bg := immImg.RGBAAt(24, 24)
+	if bg.R < 220 || bg.G < 220 || bg.B < 220 {
+		t.Fatalf("expected clean light top bar background at (24,24), got rgba(%d,%d,%d,%d)", bg.R, bg.G, bg.B, bg.A)
+	}
+
+	// Verify no top-bar overlap at both wide (1440x820) and narrow (960x620) widths.
+	for _, sz := range [][2]int{{1440, 820}, {960, 620}} {
+		tt.SetSize(sz[0], sz[1])
+		tt.Frame()
+		tt.Frame()
+		searchRect, ok := tt.Find("搜索")
+		if !ok || searchRect.W < 80 {
+			t.Fatalf("immersive search box %+v missing or collapsed at %dx%d", searchRect, sz[0], sz[1])
+		}
+		for _, neighbor := range []string{"经典布局", "沉浸布局", "下载列表"} {
+			nr, ok := tt.Find(neighbor)
+			if !ok {
+				t.Fatalf("%q missing at %dx%d", neighbor, sz[0], sz[1])
+			}
+			if rectsOverlap(searchRect.X, searchRect.Y, searchRect.W, searchRect.H, nr.X, nr.Y, nr.W, nr.H) {
+				t.Fatalf("immersive search %+v overlaps %q %+v at %dx%d", searchRect, neighbor, nr, sz[0], sz[1])
+			}
+		}
+	}
+}
+
+// #516 / #564: in immersive watch mode, bili-stage reaches window y=0 under an
+// auto-hiding full-width floating top bar so dmOverBars flies top-lane danmaku
+// from the window's very top edge (both with drawer closed and open alongside
+// Windows caption buttons #530/#540), and theater mode keeps y=0 behavior too.
+func TestBiliDanmakuOverBarsTopEdge(t *testing.T) {
 	t.Parallel()
 	a, tt := newBiliPlayingApp(t, &stubBiliService{})
+	a.now = tt.Now // keep danmakuLayer late=0 regardless of CI wall-clock load
 	open := a.openBiliStream
 	a.openBiliStream = func(ctx context.Context, u string, o media.StreamOptions, f bool) (players, error) {
 		p, err := open(ctx, u, o, f)
@@ -90,50 +179,72 @@ func TestBiliImmersiveDanmakuTopEdge(t *testing.T) {
 	}
 	bp := a.bili.player
 	a.biliLoadStream(bp, bp.currentCID(), 0)
-	waitUntil(t, a, tt, "landscape stream ready", func() bool { _, ok := bp.pl.vp.(landscapePlayer); return ok })
+	waitUntil(t, a, tt, "landscape stream ready", func() bool { _, ok := bp.pl.vp.(landscapePlayer); return ok && bp.dmLoaded })
 
 	a.biliWatchLayout = "immersive"
 	bp.drawerOpen = false
-	a.dmOverBars = true
 	tt.SetSize(1600, 1000) // 16:10 window with 16:9 video -> black bars above & below picture
+	tt.SetTitleBar(ui.TitleBar{Height: 56, Right: 138, Bottom: 56})
 	tt.Frame()
 	tt.Frame()
 
-	// Move pointer away from top bar and let the floating top bar auto-hide.
-	tt.Move(800, 500)
-	tt.Advance(biliImmTopBarHideDelay + 300*time.Millisecond)
-	tt.Frame()
-
-	// Floating top bar is hidden while actively playing away from top.
-	if err := tt.Click("经典布局"); err == nil {
-		t.Fatal("expected floating top bar auto-hidden while playing away from top")
-	}
-
-	// Fly a bright white top-lane bullet and verify pixels appear right at the
-	// window's top edge (y < 30, well above topBarHeight = 56).
 	fp := bp.pl.vp.(landscapePlayer).fakeHGVideoPlayer
 	fp.mu.Lock()
 	fp.pos, fp.playing = 10*time.Second, true
 	fp.mu.Unlock()
 	bp.paused, bp.dmLoading, bp.dmLoaded = false, false, true
 	bp.danmaku = []bili.Danmaku{{At: 9500 * time.Millisecond, Text: "最顶上弹幕测试最顶上弹幕测试", Color: 0xFFFFFF}}
-	bp.dm = dmField{}
-	tt.Frame()
 
-	minLitY := firstBrightYInBand(tt.Image(), 20, 1580, 0, int(topBarHeight))
-	if minLitY < 0 || minLitY >= 30 {
-		t.Fatalf("with dmOverBars=true in immersive stage, expected danmaku pixels near y=0 (<30), got first bright y=%d", minLitY)
+	// Move pointer away from top bar and let the floating top bar auto-hide.
+	tt.Move(800, 500)
+	tt.Advance(biliImmTopBarHideDelay + 300*time.Millisecond)
+	tt.Frame()
+	if _, ok := tt.Access("返回"); ok {
+		t.Fatal("expected floating top bar auto-hidden while playing away from top")
+	}
+	if err := tt.Click("经典布局"); err == nil {
+		t.Fatal("expected floating top bar not clickable while auto-hidden")
 	}
 
-	// Turning off dmOverBars keeps that same top edge clear of danmaku.
+	// With dmOverBars=true in immersive mode (drawer closed), danmaku reaches window y=0 (<30).
+	a.dmOverBars = true
+	bp.dm = dmField{}
+	tt.Frame()
+	if minLitY := firstBrightYInBand(tt.Image(), 20, 1580, 0, int(topBarHeight)); minLitY < 0 || minLitY >= 30 {
+		t.Fatalf("with dmOverBars=true in immersive mode, expected danmaku near y=0 (<30), got first bright y=%d", minLitY)
+	}
 	a.dmOverBars = false
 	bp.dm = dmField{}
 	tt.Frame()
 	if yOff := firstBrightYInBand(tt.Image(), 20, 1580, 0, 30); yOff >= 0 {
-		t.Fatalf("with dmOverBars=false, expected top 30px clear of danmaku, got bright pixel at y=%d", yOff)
+		t.Fatalf("with dmOverBars=false in immersive mode, expected top 30px clear, got bright pixel at y=%d", yOff)
 	}
 
-	// Pausing while pointer is still away from top reveals the floating top bar.
+	// With drawer OPEN on Windows, stage danmaku STILL reaches window y=0 while
+	// drawer tabs and 收起侧栏 stay clear below topBarHeight / Windows caption buttons (#540/#530).
+	bp.drawerOpen = true
+	a.dmOverBars = true
+	bp.dm = dmField{}
+	tt.Frame()
+	tt.Frame()
+	stageRight := int(1600 - 14 - a.biliDrawerSideW(1600) - 14)
+	if minLitY := firstBrightYInBand(tt.Image(), 20, stageRight-20, 0, int(topBarHeight)); minLitY < 0 || minLitY >= 30 {
+		t.Fatalf("with drawer open and dmOverBars=true, expected stage danmaku near y=0 (<30), got first bright y=%d", minLitY)
+	}
+	for _, label := range []string{"详情", "评论", "推荐", "弹幕", "收起侧栏"} {
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("drawer control %q missing while floating top bar hidden", label)
+		}
+		if r.Y < topBarHeight {
+			t.Fatalf("drawer control %q %+v rose above topBarHeight=%d into Windows caption zone", label, r, topBarHeight)
+		}
+		if rectsOverlap(r.X, r.Y, r.W, r.H, 1600-144, 0, 144, 56) {
+			t.Fatalf("drawer control %q %+v overlaps Windows caption buttons", label, r)
+		}
+	}
+
+	// Pausing while pointer is still away from top reveals the full-width floating top bar.
 	bp.paused = true
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
@@ -146,6 +257,9 @@ func TestBiliImmersiveDanmakuTopEdge(t *testing.T) {
 	tt.Move(800, 500)
 	tt.Advance(biliImmTopBarHideDelay + 300*time.Millisecond)
 	tt.Frame()
+	if _, ok := tt.Access("返回"); ok {
+		t.Fatal("expected floating top bar hidden again after resuming playback")
+	}
 	tt.Move(200, 20)
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
@@ -155,6 +269,35 @@ func TestBiliImmersiveDanmakuTopEdge(t *testing.T) {
 	tt.Frame()
 	if a.biliImmersiveWatch() {
 		t.Fatal("expected classic layout restored via floating top bar")
+	}
+
+	// Classic layout keeps its fixed top bar visible even while playing away from top.
+	tt.Move(800, 500)
+	tt.Advance(biliImmTopBarHideDelay + 300*time.Millisecond)
+	tt.Frame()
+	if _, ok := tt.Access("返回"); !ok {
+		t.Fatal("expected classic layout top bar to remain visible while playing away from top")
+	}
+
+	// In theater (网页全屏) mode, dmOverBars also flies danmaku from y=0.
+	a.theater = true
+	bp.drawerOpen = false
+	a.dmOverBars = true
+	bp.dm = dmField{}
+	tt.Frame()
+	tt.Move(800, 500)
+	tt.Advance(5 * time.Second)
+	tt.Frame()
+	tt.Advance(500 * time.Millisecond)
+	tt.Frame()
+	if minLitY := firstBrightYInBand(tt.Image(), 20, 1580, 0, int(topBarHeight)); minLitY < 0 || minLitY >= 30 {
+		t.Fatalf("with dmOverBars=true in theater mode, expected danmaku near y=0 (<30), got first bright y=%d", minLitY)
+	}
+	a.dmOverBars = false
+	bp.dm = dmField{}
+	tt.Frame()
+	if yOff := firstBrightYInBand(tt.Image(), 20, 1580, 0, 30); yOff >= 0 {
+		t.Fatalf("with dmOverBars=false in theater mode, expected top 30px clear, got bright pixel at y=%d", yOff)
 	}
 }
 
@@ -178,20 +321,24 @@ func firstBrightYInBand(img *image.RGBA, x0, x1, y0, y1 int) int {
 	return -1
 }
 
-// #517: 排行榜, 观看历史, and 稍后再看 share an adaptive compact multi-column grid
-// that scales to 5+ columns on wide screens (2560px) while keeping cover badges,
-// watch progress, and 稍后再看's remove button working without opening the video.
+// #517, #565: 排行榜, 观看历史, and 稍后再看 share Home's 3/4/5 column density
+// switch (大卡 / 标准 / 紧凑 via a.biliGridDensity) instead of a separate
+// 6-column grid, while keeping cover badges, watch progress, and 稍后再看's
+// remove button working without opening the video.
 func TestBiliCompactGridMultiColumnAndActions(t *testing.T) {
 	t.Parallel()
 
-	if got := biliWideCols(500, biliFeedInset(500)); got != 1 {
-		t.Fatalf("biliWideCols(500) = %d, want 1", got)
-	}
-	if got := biliWideCols(1440, biliFeedInset(1440)); got < 4 {
-		t.Fatalf("biliWideCols(1440) = %d, want >= 4", got)
-	}
-	if got := biliWideCols(2560, biliFeedInset(2560)); got < 5 {
-		t.Fatalf("biliWideCols(2560) = %d, want >= 5", got)
+	for _, tc := range []struct {
+		density string
+		want    int
+	}{
+		{"", 3},
+		{"medium", 4},
+		{"compact", 5},
+	} {
+		if got, _ := biliGridLayout(2560, tc.density); got != tc.want {
+			t.Fatalf("biliGridLayout(2560, %q) = %d, want %d", tc.density, got, tc.want)
+		}
 	}
 
 	var (
@@ -255,53 +402,74 @@ func TestBiliCompactGridMultiColumnAndActions(t *testing.T) {
 	tt.Frame()
 	waitUntil(t, a, tt, "auth checked", func() bool { return a.bili.authChecked && a.bili.signedIn })
 
-	// 1. 排行榜 at 2560px places 6 cards across row 0 and wraps the 7th to row 1.
+	assertCols := func(prefix string, wantCols int) {
+		t.Helper()
+		first, ok0 := tt.Access(fmt.Sprintf("%s1", prefix))
+		lastInRow, okLast := tt.Access(fmt.Sprintf("%s%d", prefix, wantCols))
+		nextRow, okNext := tt.Access(fmt.Sprintf("%s%d", prefix, wantCols+1))
+		if !ok0 || !okLast || !okNext {
+			t.Fatalf("%s cards missing for %d cols: first=%v last=%v next=%v", prefix, wantCols, ok0, okLast, okNext)
+		}
+		if first.Bounds.Y != lastInRow.Bounds.Y {
+			t.Fatalf("%s expected cards 1..%d on row 1: #1=%+v #%d=%+v", prefix, wantCols, first.Bounds, wantCols, lastInRow.Bounds)
+		}
+		if nextRow.Bounds.Y <= first.Bounds.Y {
+			t.Fatalf("%s expected card %d wrapped onto row 2 (max %d cols): #1=%+v #%d=%+v", prefix, wantCols+1, wantCols, first.Bounds, wantCols+1, nextRow.Bounds)
+		}
+	}
+
+	// 1. 排行榜 defaults to 大卡 (3 cols), switches to 标准 (4) and 紧凑 (5, never 6) via the shared density bar.
 	a.biliSelectRoot(biliRootRank)
 	waitUntil(t, a, tt, "rank loaded", func() bool { return a.bili.rankList(0).loaded })
 	tt.Frame()
 	tt.Frame()
-	wantCols := biliWideCols(2560, biliFeedInset(2560))
-	if wantCols < 5 {
-		t.Fatalf("expected >= 5 columns at 2560px, got %d", wantCols)
-	}
-	first, ok0 := tt.Access("排行紧凑卡1")
-	lastInRow, okLast := tt.Access(fmt.Sprintf("排行紧凑卡%d", wantCols))
-	nextRow, okNext := tt.Access(fmt.Sprintf("排行紧凑卡%d", wantCols+1))
-	if !ok0 || !okLast || !okNext {
-		t.Fatalf("rank compact cards missing: first=%v last=%v next=%v", ok0, okLast, okNext)
-	}
-	if first.Bounds.Y != lastInRow.Bounds.Y {
-		t.Fatalf("expected cards 1..%d on same row: #1=%+v #%d=%+v", wantCols, first.Bounds, wantCols, lastInRow.Bounds)
-	}
-	if nextRow.Bounds.Y <= first.Bounds.Y {
-		t.Fatalf("expected card %d wrapped onto row 2: #1=%+v #%d=%+v", wantCols+1, first.Bounds, wantCols+1, nextRow.Bounds)
-	}
+	assertCols("排行紧凑卡", 3)
 
-	// 2. 观看历史 at 2560px shares the same multi-column compact grid and keeps progress text.
+	if err := tt.Click("标准视图"); err != nil {
+		t.Fatalf("click 标准视图 on rank: %v", err)
+	}
+	tt.Frame()
+	tt.Frame()
+	assertCols("排行紧凑卡", 4)
+
+	if err := tt.Click("紧凑视图"); err != nil {
+		t.Fatalf("click 紧凑视图 on rank: %v", err)
+	}
+	tt.Frame()
+	tt.Frame()
+	assertCols("排行紧凑卡", 5)
+
+	// 2. 观看历史 follows the same shared 紧凑 (5 cols) density and keeps progress text.
 	a.biliOpenMineTab(biliMineTabHistory)
 	waitUntil(t, a, tt, "history loaded", func() bool { return a.bili.mine.history.loaded })
 	tt.Frame()
 	tt.Frame()
-	h1, okH1 := tt.Access("历史紧凑卡1")
-	h5, okH5 := tt.Access("历史紧凑卡5")
-	if !okH1 || !okH5 || h1.Bounds.Y != h5.Bounds.Y {
-		t.Fatalf("expected >=5 history cards on first row at 2560px: h1=%+v(%v) h5=%+v(%v)", h1.Bounds, okH1, h5.Bounds, okH5)
-	}
+	assertCols("历史紧凑卡", 5)
 	if !tt.HasText("看到 04:00") {
 		t.Fatalf("expected history progress text shown: %q", tt.Texts())
 	}
 
-	// 3. 稍后再看 at 2560px shares the multi-column compact grid; clicking 移除
-	// removes the video without opening the player, while clicking a card opens it.
+	// Switching to 标准视图 in Mine updates 观看历史 to 4 cols and syncs to 稍后再看.
+	if err := tt.Click("标准视图"); err != nil {
+		t.Fatalf("click 标准视图 on mine: %v", err)
+	}
+	tt.Frame()
+	tt.Frame()
+	assertCols("历史紧凑卡", 4)
+
+	// 3. 稍后再看 syncs to 4 cols, switches to 3 cols on 大卡视图, and keeps 移除/打开 working.
 	a.biliOpenMineTab(biliMineTabWatchLater)
 	waitUntil(t, a, tt, "watch later loaded", func() bool { return a.bili.mine.watchLaterLoaded })
 	tt.Frame()
 	tt.Frame()
-	w1, okW1 := tt.Access("稍后紧凑卡1")
-	w5, okW5 := tt.Access("稍后紧凑卡5")
-	if !okW1 || !okW5 || w1.Bounds.Y != w5.Bounds.Y {
-		t.Fatalf("expected >=5 watch-later cards on first row at 2560px: w1=%+v(%v) w5=%+v(%v)", w1.Bounds, okW1, w5.Bounds, okW5)
+	assertCols("稍后紧凑卡", 4)
+	if err := tt.Click("大卡视图"); err != nil {
+		t.Fatalf("click 大卡视图 on watch later: %v", err)
 	}
+	tt.Frame()
+	tt.Frame()
+	assertCols("稍后紧凑卡", 3)
+
 	if err := tt.Click("从稍后再看移除"); err != nil {
 		t.Fatalf("click 从稍后再看移除: %v", err)
 	}

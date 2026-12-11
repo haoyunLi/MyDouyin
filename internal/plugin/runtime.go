@@ -67,10 +67,11 @@ type scriptInstance struct {
 	hist     *HistoryStore
 	compiled *compiledPlugin
 	net      *pluginNetHost
-	storage  pluginStorage
 
 	kvMu sync.RWMutex
 	kv   map[string]string
+
+	legacyHostConfig bool
 
 	poolMu sync.Mutex
 	idle   []*runtimeWorker
@@ -97,12 +98,6 @@ func newScriptInstance(m Manifest, cfg RuntimeConfig, hist *HistoryStore, compil
 	if err != nil {
 		return nil, err
 	}
-	if m.HasCapability(CapLocalStorage) {
-		if err := validatePluginID(m.ID); err != nil {
-			return nil, err
-		}
-		inst.storage.configure(cfg.ProfileDir, m.ID)
-	}
 	inst.net = netHost
 	return inst, nil
 }
@@ -121,13 +116,7 @@ func (s *scriptInstance) Reconfigure(cfg RuntimeConfig) error {
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = s.manifest.Network.BaseURL
 	}
-	if err := s.net.applyConfig(cfg); err != nil {
-		return err
-	}
-	if s.manifest.HasCapability(CapLocalStorage) {
-		s.storage.configure(cfg.ProfileDir, s.ID())
-	}
-	return nil
+	return s.net.applyConfig(cfg)
 }
 
 func (s *scriptInstance) Close() error {
@@ -271,14 +260,18 @@ func jsArgToString(r *moejs.Realm, args []moejs.Value, idx int) (string, error) 
 }
 
 func (s *scriptInstance) hostGlobals() map[string]any {
-	globals := map[string]any{
+	return map[string]any{
 		"config": moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
 			baseURL, proxyURL, _, direct := s.net.snapshotConfig()
-			return r.FromGo(map[string]any{
+			cfg := map[string]any{
 				"baseUrl":  baseURL,
 				"proxyUrl": proxyURL,
 				"direct":   direct,
-			})
+			}
+			if !s.legacyHostConfig {
+				cfg["hevcAudioProbe"] = true
+			}
+			return r.FromGo(cfg)
 		}),
 		"hmacSHA256Hex": moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			secret, err := jsArgToString(r, args, 0)
@@ -409,11 +402,6 @@ func (s *scriptInstance) hostGlobals() map[string]any {
 			return moejs.Undefined(), nil
 		}),
 	}
-	if s.manifest.HasCapability(CapLocalStorage) {
-		globals["storageGet"] = moejs.NativeFunc(s.storage.jsGet)
-		globals["storageSet"] = moejs.NativeFunc(s.storage.jsSet)
-	}
-	return globals
 }
 
 func resolveAgainstBase(baseURL, rawURL string) (*url.URL, error) {

@@ -49,20 +49,16 @@ func (p *picture) drop() {
 }
 
 const (
-	keepPictures  = 48
-	pictureBudget = 12 << 20 // decoded pixels; GPU textures may hold another copy
-	// A desktop gallery can display dozens of covers at once. Keep a bounded
-	// working set while its detail page covers the grid (see Bilibili #349).
-	galleryPictureKeep   = 80
-	galleryPictureBudget = 40 << 20
-	commentFullEdge      = 1600
-	wideCoverEdge        = 1760 // 精选's 16:9 cover, whole, for its big card
-	pictureEdge          = 720
-	coverEdge            = 640 // 精选's and 直播's covers whole: a card 2x wide needs about as much
-	thumbEdge            = 320
-	commentPicEdge       = 256
-	avatarEdge           = 160
-	emojiEdge            = 64
+	keepPictures    = 48
+	pictureBudget   = 12 << 20 // decoded pixels; GPU textures may hold another copy
+	commentFullEdge = 1600
+	wideCoverEdge   = 1760 // 精选's 16:9 cover, whole, for its big card
+	pictureEdge     = 720
+	coverEdge       = 640 // 精选's and 直播's covers whole: a card 2x wide needs about as much
+	thumbEdge       = 320
+	commentPicEdge  = 256
+	avatarEdge      = 160
+	emojiEdge       = 64
 )
 
 func newImages(fetch func(string) ([]byte, error), post func(func())) *images {
@@ -91,7 +87,7 @@ func (im *images) getFull(url string) (*ui.Bitmap, *ui.VideoPlayer) {
 
 func (im *images) getKeyed(key, url string, maxEdge int) *ui.Bitmap {
 	if p := im.picture(key, url, maxEdge, false); p != nil {
-		return p.bitmap(im.frame)
+		return p.bmp
 	}
 	return nil
 }
@@ -101,7 +97,7 @@ func (im *images) getKeyed(key, url string, maxEdge int) *ui.Bitmap {
 // ui.Video plays while it shows; nil for a still one.
 func (im *images) getMotion(key, url string, maxEdge int) (*ui.Bitmap, *ui.VideoPlayer) {
 	if p := im.picture("@motion:"+key, url, maxEdge, true); p != nil {
-		return p.bitmap(im.frame), p.player
+		return p.bmp, p.player
 	}
 	return nil, nil
 }
@@ -138,14 +134,10 @@ func (im *images) picture(key, url string, maxEdge int, motion bool) *picture {
 		go im.load(key, url, p, maxEdge, motion)
 		return nil
 	}
-	return p
-}
-
-func (p *picture) bitmap(frame int) *ui.Bitmap {
 	if p.bmp != nil && p.drawn == 0 {
-		p.drawn = frame + 1
+		p.drawn = im.frame + 1
 	}
-	return p.bmp
+	return p
 }
 
 // failedAt reports whether the picture asked for by key failed to load.

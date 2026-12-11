@@ -389,7 +389,6 @@ func (a *app) mergedMarketItems(installedMap map[string]plugin.Manifest) []plugi
 	if len(items) == 0 {
 		items = plugin.SeedMarketItems()
 	}
-	items = desktopMarketItems(items)
 	seen := make(map[string]bool, len(items))
 	for _, it := range items {
 		seen[it.ID] = true
@@ -756,7 +755,6 @@ func (a *app) applyInstalledBundleOpts(bundle plugin.Bundle, silent bool) (plugi
 				a.ensurePlugin(m.ID)
 			} else {
 				a.pluginSuspend(m.ID)
-				a.xhsWebDestroy(prev)
 				if prev.hist != nil {
 					_ = prev.hist.Flush()
 				}
@@ -835,7 +833,6 @@ func (a *app) uninstallPlugin(id string) {
 	if a.plugins != nil {
 		if p := a.plugins[id]; p != nil {
 			a.pluginSuspend(id)
-			a.xhsWebDestroy(p)
 			if p.hist != nil {
 				_ = p.hist.Flush()
 			}

@@ -71,25 +71,23 @@ func cloneChannelSpecs(in []ChannelSpec) []ChannelSpec {
 
 func cloneCatalogCard(c CatalogCard) CatalogCard {
 	return CatalogCard{
-		ID:                strings.Clone(c.ID),
-		WorkID:            strings.Clone(c.WorkID),
-		AuthorURL:         strings.Clone(c.AuthorURL),
-		Title:             strings.Clone(c.Title),
-		ContentKind:       strings.Clone(c.ContentKind),
-		Year:              c.Year,
-		Area:              strings.Clone(c.Area),
-		Language:          strings.Clone(c.Language),
-		Genres:            cloneStringSlice(c.Genres),
-		Actors:            cloneStringSlice(c.Actors),
-		Directors:         cloneStringSlice(c.Directors),
-		PosterURL:         strings.Clone(c.PosterURL),
-		PosterAspectRatio: c.PosterAspectRatio,
-		BackdropURL:       strings.Clone(c.BackdropURL),
-		Remarks:           strings.Clone(c.Remarks),
-		Description:       strings.Clone(c.Description),
-		HeatValue:         c.HeatValue,
-		Score:             strings.Clone(c.Score),
-		Playable:          c.Playable,
+		ID:          strings.Clone(c.ID),
+		WorkID:      strings.Clone(c.WorkID),
+		Title:       strings.Clone(c.Title),
+		ContentKind: strings.Clone(c.ContentKind),
+		Year:        c.Year,
+		Area:        strings.Clone(c.Area),
+		Language:    strings.Clone(c.Language),
+		Genres:      cloneStringSlice(c.Genres),
+		Actors:      cloneStringSlice(c.Actors),
+		Directors:   cloneStringSlice(c.Directors),
+		PosterURL:   strings.Clone(c.PosterURL),
+		BackdropURL: strings.Clone(c.BackdropURL),
+		Remarks:     strings.Clone(c.Remarks),
+		Description: strings.Clone(c.Description),
+		HeatValue:   c.HeatValue,
+		Score:       strings.Clone(c.Score),
+		Playable:    c.Playable,
 	}
 }
 
@@ -126,21 +124,7 @@ func cloneHomeFeed(hf HomeFeed) HomeFeed {
 }
 
 func cloneBrowsePage(bp BrowsePage) BrowsePage {
-	var profile *AuthorProfile
-	if src := bp.Profile; src != nil {
-		profile = &AuthorProfile{
-			ID:        strings.Clone(src.ID),
-			URL:       strings.Clone(src.URL),
-			Name:      strings.Clone(src.Name),
-			AvatarURL: strings.Clone(src.AvatarURL),
-			Bio:       strings.Clone(src.Bio),
-			Following: strings.Clone(src.Following),
-			Followers: strings.Clone(src.Followers),
-			Likes:     strings.Clone(src.Likes),
-		}
-	}
 	return BrowsePage{
-		Profile: profile,
 		Cards:   cloneCatalogCards(bp.Cards),
 		Page:    bp.Page,
 		HasMore: bp.HasMore,

@@ -255,7 +255,7 @@ func runCLIPluginMarket(reg *plugin.Registry, stdout io.Writer) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	items, _ := plugin.FetchMarket(ctx, plugin.NewMarketHTTPClient(""), nil)
-	for _, it := range desktopMarketItems(items) {
+	for _, it := range items {
 		status := "available"
 		if reg != nil {
 			if _, ok := reg.Manifest(it.ID); ok {
@@ -287,7 +287,6 @@ func runCLIPluginInstall(reg *plugin.Registry, target string, stdout, stderr io.
 		bundle, err = plugin.BundleFromPath(trimmed)
 	} else {
 		items, _ := plugin.FetchMarket(ctx, hc, nil)
-		items = desktopMarketItems(items)
 		var matched *plugin.MarketItem
 		for i := range items {
 			if strings.EqualFold(items[i].ID, trimmed) || strings.EqualFold(items[i].Name, trimmed) || items[i].Label == trimmed {

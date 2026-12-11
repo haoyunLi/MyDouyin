@@ -181,9 +181,6 @@ func defaultPluginLogo(id string) *ui.Bitmap {
 }
 
 func pluginDisplayTitle(m plugin.Manifest) string {
-	if m.ID == xhsPluginID {
-		return tl("小红书")
-	}
 	return pluginFirstNonEmpty(m.Name, m.Label, m.ID)
 }
 
@@ -203,9 +200,6 @@ func pluginDisplayLabel(m plugin.Manifest) string {
 }
 
 func pluginSubtitle(m plugin.Manifest) string {
-	if m.ID == xhsPluginID {
-		return tl("小红书 · 短视频与图文笔记")
-	}
 	if strings.TrimSpace(m.ID) == "dongpian" {
 		return "懂片帝 · AI 找片 · 影视 · 短剧"
 	}
@@ -393,9 +387,6 @@ const (
 	pluginRootShortDrama
 	pluginRootCalendar
 	pluginRootAISearch
-	pluginRootXHSFollowing
-	pluginRootXHSVideos
-	pluginRootXHSMine
 )
 
 func (r pluginRootKind) title() string {
@@ -418,9 +409,6 @@ type pluginPageKind uint8
 const (
 	pluginPageSearch pluginPageKind = iota
 	pluginPagePlayer
-	pluginPageNote
-	pluginPageXHSProfile
-	pluginPageXHSCover
 )
 
 var defaultPluginKindOptions = []plugin.FilterOption{
@@ -541,39 +529,20 @@ type pluginAISearchState struct {
 }
 
 type pluginPage struct {
-	profile       *xhsProfileViewState
-	kind          pluginPageKind
-	title         string
-	query         string
-	search        *pluginCardList
-	player        *pluginPlayer
-	note          plugin.CatalogCard
-	feed          *xhsFeed
-	articleGen    uint64
-	articleLoaded bool
-	articleCancel context.CancelFunc
-	photos        []string
-	photoIndex    int
-	reading       bool
+	kind   pluginPageKind
+	title  string
+	query  string
+	search *pluginCardList
+	player *pluginPlayer
 }
 
 type pluginApp struct {
-	xhsWeb          xhsWebState
-	xhsLive         xhsLiveClient
-	xhsAccountFeed  xhsAccountFeed
-	xhsDiscovery    xhsDiscovery
-	xhsStreams      xhsStreams
-	personal        *xhsPersonalStore
-	xhsMine         xhsMineState
-	xhsFollowScroll ui.ScrollState
-	xhsFollowing    xhsFollowingFeed
-	xhsVideoScroll  ui.ScrollState
-	id              string
-	manifest        plugin.Manifest
-	inst            plugin.Instance
-	hist            *plugin.HistoryStore
-	proxyURL        string
-	img             *images
+	id       string
+	manifest plugin.Manifest
+	inst     plugin.Instance
+	hist     *plugin.HistoryStore
+	proxyURL string
+	img      *images
 
 	root  pluginRootKind
 	stack []*pluginPage
@@ -717,9 +686,6 @@ func (p *pluginApp) availableRoots() []pluginRootKind {
 	if p == nil {
 		return []pluginRootKind{pluginRootHome}
 	}
-	if p.id == xhsPluginID {
-		return []pluginRootKind{pluginRootHome, pluginRootXHSFollowing, pluginRootXHSVideos, pluginRootXHSMine}
-	}
 	var out []pluginRootKind
 	for _, entry := range []struct {
 		capName string
@@ -805,16 +771,9 @@ func (p *pluginApp) initImages(a *app) {
 		Transport: tr,
 		Timeout:   15 * time.Second,
 	}
-	xhsCovers := p.xhsNativeDiscoveryEnabled()
-	if xhsCovers {
-		hc.CheckRedirect = xhsCoverRedirect
-	}
 	referer := strings.TrimSpace(p.manifest.Network.ImageReferer)
 	pid := p.id
 	im := newImages(func(rawURL string) ([]byte, error) {
-		if xhsCovers {
-			rawURL = xhsPublicImageURL(rawURL)
-		}
 		u, err := url.Parse(strings.TrimSpace(rawURL))
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return nil, fmt.Errorf("plugin %s: invalid poster url", pid)
@@ -849,11 +808,7 @@ func (p *pluginApp) initImages(a *app) {
 				if referer != "" {
 					dreq.Header.Set("Referer", referer)
 				}
-				client := pluginDirectMediaClient()
-				if xhsCovers {
-					client = &http.Client{Transport: client.Transport, CheckRedirect: xhsCoverRedirect, Timeout: client.Timeout}
-				}
-				if dresp, derr := client.Do(dreq); derr == nil {
+				if dresp, derr := pluginDirectMediaClient().Do(dreq); derr == nil {
 					resp, err = dresp, nil
 				}
 			}
@@ -878,9 +833,6 @@ func (p *pluginApp) initImages(a *app) {
 		im.cacheDir = filepath.Join(a.cacheDir, "plugin-covers", p.id)
 	}
 	im.releasePixels = a.win != nil
-	if p.xhsNativeDiscoveryEnabled() {
-		im.keep, im.budget = galleryPictureKeep, galleryPictureBudget
-	}
 	p.img = im
 }
 
@@ -955,22 +907,6 @@ func (a *app) pluginSuspend(id string) {
 		return
 	}
 	if p := a.plugins[id]; p != nil {
-		a.xhsCloseLive(p)
-		a.xhsDestroyDiscovery(p)
-		p.xhsAccountFeed.clear()
-		a.xhsWebSuspend(p)
-		p.xhsFollowing.stop()
-		for _, pg := range p.stack {
-			if pg.profile != nil {
-				pg.profile.stop()
-			}
-		}
-		p.xhsStreams.clear()
-		if top := p.top(); top != nil && top.articleCancel != nil {
-			top.articleGen++
-			top.articleCancel()
-			top.articleCancel = nil
-		}
 		p.authOpen = false
 		if p.ai.cancel != nil {
 			p.ai.cancel()
@@ -997,7 +933,6 @@ func (a *app) pluginsClose() {
 	}
 	for id, p := range a.plugins {
 		a.pluginSuspend(id)
-		a.xhsWebDestroy(p)
 		if p != nil && p.hist != nil {
 			_ = p.hist.Flush()
 		}
@@ -1019,10 +954,6 @@ func (p *pluginApp) push(pg *pluginPage) {
 	if p == nil || pg == nil {
 		return
 	}
-	if top := p.top(); top != nil && top.profile != nil && top.profile.loading {
-		top.profile.stop()
-	}
-	p.xhsFollowing.stop()
 	p.stack = append(p.stack, pg)
 }
 
@@ -1030,7 +961,7 @@ func (p *pluginApp) inputFocused(c *ui.Context) bool {
 	if p == nil {
 		return false
 	}
-	return c.Focused(p.xhsMine.box) || c.Focused(p.searchBox) || c.Focused(p.ai.inputBox) || c.Focused(p.cookieBox)
+	return c.Focused(p.searchBox) || c.Focused(p.ai.inputBox) || c.Focused(p.cookieBox)
 }
 
 func (a *app) pluginModalOpen() bool {
@@ -1043,20 +974,9 @@ func (a *app) pluginPopFor(p *pluginApp) bool {
 		return false
 	}
 	top := p.stack[len(p.stack)-1]
-	if top.profile != nil {
-		top.profile.stop()
-	}
 	p.stack = p.stack[:len(p.stack)-1]
-	if top.articleCancel != nil {
-		top.articleCancel()
-	}
 	if top.kind == pluginPagePlayer {
-		p.xhsStreams.clear()
 		a.pluginStopPlayerFor(p)
-	}
-	// A profile may open another video while the originating one is suspended.
-	if prev := p.top(); p.id == xhsPluginID && prev != nil && prev.kind == pluginPagePlayer {
-		p.player = prev.player
 	}
 	return true
 }
@@ -1075,14 +995,6 @@ func (a *app) pluginEscape() {
 		a.setFullScreen(false)
 		return
 	}
-	if p.xhsWebEnabled() {
-		a.xhsWebNavigate(p, "back")
-		return
-	}
-	if top := p.top(); top != nil && top.reading && top.kind == pluginPagePlayer {
-		top.reading = false
-		return
-	}
 	if a.pluginPlayerEscape(p) {
 		return
 	}
@@ -1090,10 +1002,6 @@ func (a *app) pluginEscape() {
 }
 
 func (a *app) pluginSelectRootFor(p *pluginApp, root pluginRootKind) {
-	if p.xhsWebEnabled() {
-		a.xhsWebNavigate(p, xhsRootAction(root))
-		return
-	}
 	if p == nil {
 		return
 	}
@@ -1102,9 +1010,6 @@ func (a *app) pluginSelectRootFor(p *pluginApp, root pluginRootKind) {
 	}
 	for len(p.stack) > 0 {
 		a.pluginPopFor(p)
-	}
-	if root != pluginRootXHSFollowing {
-		p.xhsFollowing.stop()
 	}
 	p.root = root
 	a.pluginEnsureLoadedFor(p)
@@ -1122,19 +1027,7 @@ func (a *app) pluginEnsureActiveLoaded() {
 }
 
 func (a *app) pluginEnsureLoadedFor(p *pluginApp) {
-	if p.xhsNativeSocial() {
-		if !p.xhsLive.auth && p.xhsLive.top() == nil && !p.xhsAccountFeed.open {
-			if !p.xhsDiscovery.initialized {
-				a.xhsStartDiscovery(p, false)
-			}
-			if p.xhsDiscovery.open {
-				a.xhsWarmVideos(p)
-				a.xhsWarmFollowing(p)
-			}
-		}
-		return
-	}
-	if p == nil || p.inst == nil || p.xhsWebEnabled() {
+	if p == nil || p.inst == nil {
 		return
 	}
 	if !slices.Contains(p.availableRoots(), p.root) {
@@ -1152,13 +1045,9 @@ func (a *app) pluginEnsureLoadedFor(p *pluginApp) {
 		return
 	}
 	switch p.root {
-	case pluginRootHome, pluginRootXHSVideos, pluginRootXHSFollowing:
+	case pluginRootHome:
 		if p.hasCap(plugin.CapHome) && !p.homeLoaded && !p.homeLoading && p.homeErr == "" {
 			a.pluginLoadHomeFor(p, false)
-		}
-	case pluginRootXHSMine:
-		if p.xhsMine.imports && !p.catalog.loaded && !p.catalog.loading && p.catalog.err == "" {
-			a.pluginLoadCatalogFor(p, false)
 		}
 	case pluginRootCatalog:
 		if p.hasCap(plugin.CapCatalog) && !p.catalog.loaded && !p.catalog.loading && p.catalog.err == "" {
@@ -1408,16 +1297,6 @@ func (a *app) pluginSearchFor(p *pluginApp, raw string) {
 		return
 	}
 	p.searchQuery = q
-	if p.xhsWebEnabled() {
-		a.xhsWebSearch(p, q)
-		return
-	}
-	if p.id == xhsPluginID {
-		if link := xhsProfileLinkFromText(q); link != "" {
-			a.xhsOpenProfile(p, link, "")
-			return
-		}
-	}
 	if itemID, rawURL, sq, ok := p.manifest.MatchOpen(q); ok {
 		if itemID != "" && (rawURL != "" || itemID == q) {
 			a.pluginOpenCardFor(p, plugin.CatalogCard{ID: itemID, Title: itemID})
@@ -1428,18 +1307,15 @@ func (a *app) pluginSearchFor(p *pluginApp, raw string) {
 			p.searchQuery = sq
 		}
 	}
-	title := q
-	if p.id == xhsPluginID && xhsShareQuery(q) {
-		title = tl("分享的笔记")
-	} else if a.hub != nil {
+	if a.hub != nil {
 		a.hub.RecordSearch(q, p.hubSource())
 	}
-	if top := p.top(); top != nil && (top.kind == pluginPagePlayer || top.kind == pluginPageNote) {
+	if top := p.top(); top != nil && top.kind == pluginPagePlayer {
 		a.pluginPopFor(p)
 	}
 	if top := p.top(); top != nil && top.kind == pluginPageSearch {
 		top.query = q
-		top.title = title
+		top.title = q
 		if top.search == nil {
 			top.search = newPluginCardList()
 		}
@@ -1448,7 +1324,7 @@ func (a *app) pluginSearchFor(p *pluginApp, raw string) {
 	}
 	pg := &pluginPage{
 		kind:   pluginPageSearch,
-		title:  title,
+		title:  q,
 		query:  q,
 		search: newPluginCardList(),
 	}
@@ -1457,7 +1333,7 @@ func (a *app) pluginSearchFor(p *pluginApp, raw string) {
 }
 
 func (a *app) pluginLoadSearchPage(p *pluginApp, pg *pluginPage, more bool) {
-	if p == nil || p.inst == nil || pg == nil || pg.search == nil || (more && pg.search.loading) {
+	if p == nil || p.inst == nil || pg == nil || pg.search == nil || pg.search.loading {
 		return
 	}
 	l := pg.search
@@ -1494,10 +1370,6 @@ func (a *app) pluginLoadSearchPage(p *pluginApp, pg *pluginPage, more bool) {
 			}
 			l.loaded = true
 			l.err = ""
-			if p.id == xhsPluginID && xhsShareQuery(query) && len(res.Cards) > 0 {
-				// An imported post changes the private library, not public discovery.
-				p.catalog.reset()
-			}
 			added := l.appendUnique(res.Cards)
 			l.page = reqPage + 1
 			l.hasMore = res.HasMore && added > 0
@@ -1787,10 +1659,6 @@ func pluginKindLabel(kind string) string {
 		return "短剧"
 	case "radio":
 		return "电台"
-	case "note":
-		return "图文"
-	case "video":
-		return "视频"
 	default:
 		return ""
 	}
