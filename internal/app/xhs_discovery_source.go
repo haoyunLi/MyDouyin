@@ -184,6 +184,45 @@ func xhsChangeDiscoveryChannel(parent context.Context, view xhsDiscoveryDocument
 	}
 }
 
+// The public card metadata may be an array or a hydrated Vue ref. Match
+// a tile by note ID or by its advertised image, never by its grid position.
+const xhsCoverResolver = `(() => {
+  const state=window.__INITIAL_STATE__ || {};
+  const byID=new Map(), byImage=new Map();
+  const array=v=>[v,v?.value,v?._value,v?._rawValue].find(Array.isArray) || [];
+  const asset=raw=>{
+    if(!raw)return '';
+    try {
+      const u=new URL(raw);
+      return u.hostname+u.pathname.split('!')[0];
+    } catch {return ''}
+  };
+  for(const group of [state.feed?.feeds,state.search?.feeds,state.user?.notes]){
+    for(const row of array(group).flat(1)){
+      const card=row?.noteCard || row?.note_card || row;
+      const cover=card?.cover;
+      if(!cover)continue;
+      const url=cover.infoList?.find(v=>v.imageScene==='WB_DFT')?.url || cover.urlDefault;
+      if(!url)continue;
+      if(row.id)byID.set(row.id,url);
+      for(const source of [cover.urlPre,cover.urlDefault,url]){
+        const key=asset(source);
+        if(key)byImage.set(key,url);
+      }
+    }
+  }
+  return (img,id)=>{
+    const web=s=>typeof s==='string' && /^https?:\/\//i.test(s);
+    const dom=[img?.currentSrc,img?.src,img?.getAttribute('data-src')].find(web) || '';
+    const srcset=img?.getAttribute('data-srcset') || img?.srcset || '';
+    const candidates=srcset.split(',').map(s=>s.trim().split(/\s+/))
+      .filter(([u,d])=>web(u)&&/^\d+(?:\.\d+)?[wx]$/.test(d))
+      .sort((a,b)=>parseFloat(b[1])-parseFloat(a[1]));
+    const normal=byID.get(id)||byImage.get(asset(dom))||candidates[0]?.[0]||img?.getAttribute('data-src');
+    return {url:web(normal)?normal:dom, fallback:dom && normal && normal!==dom?dom:''};
+  };
+})`
+
 const xhsDiscoveryDOM = `(([op,arg,ids,reset,scroll])=>{
   const emit=(status,fields={})=>JSON.stringify({status,...fields});
   if(!/^https:\/\/(?:www\.)?(?:rednote|xiaohongshu)\.com$/.test(location.origin))return emit('unavailable');
@@ -253,8 +292,7 @@ const xhsDiscoveryDOM = `(([op,arg,ids,reset,scroll])=>{
   const empty=notice('.empty,.empty-container,.empty-state,.empty-text,[role="status"]',/^(?:暂无(?:内容|笔记|数据)|还没有笔记|no (?:notes|posts|results)(?: yet)?)[。.!！]?$/i);
   if(!links.some(Boolean) && empty)return emit('empty',fields);
   if(!grid)return emit('pending',fields);
-  const published=window.__INITIAL_STATE__?.feed?.feeds;
-  const covers=new Map((Array.isArray(published)?published:[]).map(f=>[f.id,f.noteCard?.cover]));
+  const coverFor=` + xhsCoverResolver + `();
   const cards=[],likes={},batch=new Set();
   let extra=false;
   for(let i=0;i<nodes.length;i++){
@@ -266,10 +304,8 @@ const xhsDiscoveryDOM = `(([op,arg,ids,reset,scroll])=>{
     const cover=n.querySelector('a.cover'), image=cover?.querySelector('img'), by=n.querySelector('a.author');
     const remarks=text(by?.querySelector('.name'))||text(by);
     const title=text(n.querySelector('.title'))||cover?.getAttribute('aria-label')||image?.alt||'';
-    const pic=[image?.currentSrc,image?.src,image?.getAttribute('data-src')].find(s=>s && /^https?:\/\//i.test(s))||'';
-    const coverData=covers.get(stable);
-    const sharp=coverData?.infoList?.find(v=>v.imageScene==='WB_DFT')?.url||coverData?.urlDefault||'';
-    if(!title && !pic && !sharp)continue;
+    const artwork=coverFor(image,stable);
+    if(!title && !artwork.url)continue;
     const rect=cover.getBoundingClientRect(), laidOut=rect.width>=8 && rect.height>=8 && getComputedStyle(cover).visibility!=='hidden';
     const w=laidOut?rect.width:(Number(n.getAttribute('data-width'))||image?.naturalWidth||0);
     const h=laidOut?rect.height:(Number(n.getAttribute('data-height'))||image?.naturalHeight||0);
@@ -278,7 +314,7 @@ const xhsDiscoveryDOM = `(([op,arg,ids,reset,scroll])=>{
     const video=!!cover?.querySelector('.play-icon,video');
     batch.add(stable);
     cards.push({id,title:title.slice(0,220),remarks:remarks.slice(0,120),author_url:siteLink(by,profilePattern),
-      poster_url:sharp||pic,backdrop_url:sharp&&sharp!==pic?pic:"",poster_aspect_ratio:w>0&&h>0?w/h:0,playable:video,content_kind:video?'video':'note'});
+      poster_url:artwork.url,backdrop_url:artwork.fallback,poster_aspect_ratio:w>0&&h>0?w/h:0,playable:video,content_kind:video?'video':'note'});
   }
   if(cards.length)return emit('ready',{...fields,key,cards,likes,hasMore:!end||extra});
   if(end)return emit('end',fields);

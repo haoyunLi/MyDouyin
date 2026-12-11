@@ -91,7 +91,7 @@ func (im *images) getFull(url string) (*ui.Bitmap, *ui.VideoPlayer) {
 
 func (im *images) getKeyed(key, url string, maxEdge int) *ui.Bitmap {
 	if p := im.picture(key, url, maxEdge, false); p != nil {
-		return p.bmp
+		return p.bitmap(im.frame)
 	}
 	return nil
 }
@@ -101,7 +101,7 @@ func (im *images) getKeyed(key, url string, maxEdge int) *ui.Bitmap {
 // ui.Video plays while it shows; nil for a still one.
 func (im *images) getMotion(key, url string, maxEdge int) (*ui.Bitmap, *ui.VideoPlayer) {
 	if p := im.picture("@motion:"+key, url, maxEdge, true); p != nil {
-		return p.bmp, p.player
+		return p.bitmap(im.frame), p.player
 	}
 	return nil, nil
 }
@@ -138,10 +138,14 @@ func (im *images) picture(key, url string, maxEdge int, motion bool) *picture {
 		go im.load(key, url, p, maxEdge, motion)
 		return nil
 	}
-	if p.bmp != nil && p.drawn == 0 {
-		p.drawn = im.frame + 1
-	}
 	return p
+}
+
+func (p *picture) bitmap(frame int) *ui.Bitmap {
+	if p.bmp != nil && p.drawn == 0 {
+		p.drawn = frame + 1
+	}
+	return p.bmp
 }
 
 // failedAt reports whether the picture asked for by key failed to load.

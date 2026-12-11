@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -45,6 +46,13 @@ func xhsPublicImageURL(raw string) string {
 	}
 	u.Scheme = "https"
 	return u.String()
+}
+
+func xhsCoverRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 || req.URL.Scheme != "https" || xhsPublicImageURL(req.URL.String()) == "" {
+		return http.ErrUseLastResponse
+	}
+	return nil
 }
 
 type xhsArticle struct {

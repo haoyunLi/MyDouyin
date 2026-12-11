@@ -35,8 +35,8 @@ type xhsPublishedSnapshot struct {
 }
 
 // This is the site's own published-post grid. Collections, liked notes and
-// recommendations live outside #userPostedFeeds. No application state or
-// account credential is read.
+// recommendations live outside #userPostedFeeds. Page metadata only selects
+// the image variant for a tile that already belongs to this grid.
 const xhsPublishedDOM = `
 const visible = element => !!element?.getClientRects().length && !element.closest('[hidden],[aria-hidden=true]') && getComputedStyle(element).visibility !== 'hidden';
 const base = document.querySelector('#userPageContainer.user-page,.user-page');
@@ -48,6 +48,7 @@ const gated = /\/website-login\/|\/captcha(?:\/|$)/i.test(location.pathname) ||
   Array.from(document.querySelectorAll('.xhs-login-modal,.login-container,.login-modal,.login-dialog')).some(visible);
 const guest = account.status === 'signin';
 const items = () => Array.from(grid?.querySelectorAll(':scope > section.note-item') || []);
+const coverFor = ` + xhsCoverResolver + `();
 const info = row => {
   const cover = row.querySelector('a.cover');
   const title = row.querySelector('a.title,.footer .title');
@@ -57,7 +58,7 @@ const info = row => {
     h && /\/(?:explore|discovery\/item|user\/profile\/[a-f0-9]{24})\/[a-f0-9]{24}\/?$/i.test(new URL(h).pathname));
   const notes = new Set(links.map(h=>new URL(h).pathname.replace(/\/$/,'').split('/').pop().toLowerCase()));
   return {link:links[0] || '', ambiguous:notes.size>1, title:(title?.textContent || photo?.alt || '').trim().slice(0,400),
-    cover:photo?.currentSrc || photo?.src || '', byline:byline ? (byline.getAttribute('href') ? byline.href : '?') : '',
+    cover:coverFor(photo,notes.size===1 ? [...notes][0] : '').url, byline:byline ? (byline.getAttribute('href') ? byline.href : '?') : '',
     video:!!cover?.querySelector('.play-icon'),
     width:Number(row.getAttribute('data-width')) || photo?.naturalWidth || 0,
     height:Number(row.getAttribute('data-height')) || photo?.naturalHeight || 0};

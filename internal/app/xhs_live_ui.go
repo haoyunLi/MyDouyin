@@ -214,7 +214,7 @@ func (a *app) xhsLiveNote(c *ui.Context, p *pluginApp, pg *xhsLivePage) {
 						}
 						preview := bmp == nil
 						if bmp == nil && pg.photo == 0 {
-							if cached := p.img.m[pg.card.PosterURL]; cached != nil {
+							if cached := p.img.m["xhs-cover:"+pg.card.PosterURL]; cached != nil {
 								bmp = cached.bmp
 							}
 						}

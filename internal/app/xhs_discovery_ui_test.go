@@ -94,7 +94,8 @@ func TestXHSNativeDiscoveryReturnsToSameMasonryPosition(t *testing.T) {
 	for i := range d.cards[:20] {
 		url := fmt.Sprintf("https://fixture.invalid/cover-%d.jpg", i)
 		d.cards[i].PosterURL = url
-		p.img.m[url] = &picture{bmp: bitmap, bytes: 1 << 20, used: p.img.frame}
+		p.img.m[url] = &picture{bmp: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 2, 2)))}
+		p.img.m["xhs-cover:"+url] = &picture{bmp: bitmap, bytes: 1 << 20, used: p.img.frame}
 		p.img.bytes += 1 << 20
 	}
 	tt.Frame()

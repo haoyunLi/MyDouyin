@@ -447,6 +447,11 @@ func (a *app) xhsGallery(c *ui.Context, p *pluginApp, key string, cards []plugin
 		return cardW / float32(max(0.48, min(2.1, ratio)))
 	}
 	buckets := hgDistributeMasonry(len(cards), cols, gap, func(i int) float32 { return height(i) + 63 })
+	var lookahead []string
+	prefix, edge := "", coverEdge
+	if p.xhsNativeSocial() {
+		prefix, edge = "xhs-cover:", xhsGalleryImageEdge
+	}
 	ui.Row(c.Key(key + "-waterfall")).Gap(gap).AlignItems(ui.Start).Children(func() {
 		for col, indices := range buckets {
 			ui.Column(c.Key(fmt.Sprintf("%s:column:%d", key, col))).Width(cardW).Gap(gap).Children(func() {
@@ -481,21 +486,23 @@ func (a *app) xhsGallery(c *ui.Context, p *pluginApp, key string, cards []plugin
 						cover.Children(func() {
 							if p.img != nil && card.PosterURL != "" {
 								var bmp *ui.Bitmap
-								if cover.InViewMargin(onOff(p.xhsNativeSocial(), float32(760), float32(300))) {
-									edge := coverEdge
-									if p.xhsNativeSocial() {
-										edge = xhsGalleryImageEdge
+								key := prefix + card.PosterURL
+								visible := cover.InView()
+								if !p.xhsNativeSocial() {
+									visible = cover.InViewMargin(300)
+								}
+								if visible {
+									bmp = p.img.getKeyed(key, card.PosterURL, edge)
+									if bmp == nil && card.BackdropURL != "" && p.img.failedAt(key) {
+										bmp = p.img.getKeyed(prefix+card.BackdropURL, card.BackdropURL, edge)
 									}
-									bmp = p.img.getSized(card.PosterURL, edge)
-									if bmp == nil && card.BackdropURL != "" && p.img.failedAt(card.PosterURL) {
-										bmp = p.img.getSized(card.BackdropURL, edge)
-									}
-								} else if p.xhsDiscovery.open {
-									// On the first frame after Back, MyGo does not yet have
-									// viewport bounds. Reuse decoded covers without starting
-									// downloads or extending the lifetime of offscreen tiles.
-									if loaded := p.img.m[card.PosterURL]; loaded != nil {
+								} else {
+									// Back can render a frame before the viewport is known.
+									if loaded := p.img.m[key]; loaded != nil && p.xhsDiscovery.open {
 										bmp = loaded.bmp
+									}
+									if p.xhsNativeSocial() && cover.InViewMargin(760) {
+										lookahead = append(lookahead, card.PosterURL)
 									}
 								}
 								if bmp != nil {
@@ -546,4 +553,11 @@ func (a *app) xhsGallery(c *ui.Context, p *pluginApp, key string, cards []plugin
 			})
 		}
 	})
+	// Issue visible requests first. Leave slots free for the next scroll frame.
+	for _, url := range lookahead {
+		if len(p.img.slots) >= cap(p.img.slots)/2 {
+			break
+		}
+		p.img.picture(prefix+url, url, edge, false)
+	}
 }

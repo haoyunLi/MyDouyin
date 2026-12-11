@@ -14,7 +14,9 @@ import (
 )
 
 //go:embed xhs_live_source.js
-var xhsLiveSource string
+var xhsLiveSourceJS string
+
+var xhsLiveSource = strings.TrimSpace(xhsLiveSourceJS) + ".bind(null," + xhsCoverResolver + ")"
 
 const xhsGalleryImageEdge = 1600
 
@@ -859,6 +861,7 @@ func (a *app) xhsLiveApply(p *pluginApp, pg *xhsLivePage, s xhsLiveSnapshot, op 
 			seen[xhsFollowPostKey(c)] = true
 		}
 		for _, c := range s.Cards {
+			c.BackdropURL = xhsPublicImageURL(c.BackdropURL)
 			if c.ContentKind == "preview" && (pg.kind == "profile" || pg.kind == "mine") {
 				if xhsFollowID(c) != pg.owner || c.Title == "" {
 					continue

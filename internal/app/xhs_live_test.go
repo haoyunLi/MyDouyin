@@ -2,12 +2,31 @@ package app
 
 import (
 	"douyin/internal/plugin"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
 )
+
+func TestXHSCoverRedirectStaysOnPublishedCDN(t *testing.T) {
+	for raw, allowed := range map[string]bool{
+		"https://sns-img.rednotecdn.com/cover":         true,
+		"https://sns-img.xhscdn.com/cover":             true,
+		"http://sns-img.xhscdn.com/cover":              false,
+		"https://127.0.0.1/cover":                      false,
+		"https://sns-img.xhscdn.com.example.org/cover": false,
+	} {
+		req, err := http.NewRequest(http.MethodGet, raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (xhsCoverRedirect(req, nil) == nil) != allowed {
+			t.Errorf("unexpected cover redirect decision for %s", raw)
+		}
+	}
+}
 
 func TestXHSLiveChoosesPublishedVideoOfSelectedNote(t *testing.T) {
 	const first = "https://www.rednote.com/zh/discovery/item/aaaaaaaaaaaaaaaaaaaaaaaa"
@@ -85,7 +104,11 @@ const xhsLiveFixture = `
  assert(q('note',id,'like').status==='signin' && calls===1,'honor login')
  document.body.innerHTML='<div class="search-layout__main"><section class="note-item"><a class="cover" href="/zh/search_result/'+id+'"><img alt="搜索结果"></a><span class="title">搜索结果</span></section></div>';
  history.replaceState({},'','/zh/search_result?keyword=摄影');
+ const sharp='https://img.xhscdn.com/search-large.webp'
+ window.__INITIAL_STATE__.search={feeds:{value:[{id,noteCard:{cover:{urlDefault:sharp}}}]}}
+ document.querySelector('.cover img').src='https://img.xhscdn.com/search-preview.webp'
  const search=JSON.parse(read(['search','','摄影','','','',owner,identity()]));
+ assert(search.cards[0].poster_url===sharp,'search prefers the full cover')
  assert(search.cards.length===1 && search.cards[0].id.endsWith('/search_result/'+id),'published search permalink');
  history.replaceState({},'',self)
  document.body.innerHTML='<div class="user-page"><span class="user-name">我</span><div class="reds-tabs-list"><button class="reds-tab-item sub-tab-list">笔记</button><button class="reds-tab-item sub-tab-list active">收藏</button></div><div class="feeds-tab-container"><div class="transform-container"><div class="tab-content-item static-layout"><div class="feeds-container" id="userPostedFeeds"><section class="note-item"><a class="cover" href="/explore/'+other+'">旧笔记</a></section></div></div><div class="tab-content-item"><div class="feeds-container"><section class="note-item"><a class="cover" href="/explore/'+id+'">我的收藏</a></section></div></div></div></div></div>'

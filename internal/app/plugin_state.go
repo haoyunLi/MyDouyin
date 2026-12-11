@@ -805,9 +805,16 @@ func (p *pluginApp) initImages(a *app) {
 		Transport: tr,
 		Timeout:   15 * time.Second,
 	}
+	xhsCovers := p.xhsNativeDiscoveryEnabled()
+	if xhsCovers {
+		hc.CheckRedirect = xhsCoverRedirect
+	}
 	referer := strings.TrimSpace(p.manifest.Network.ImageReferer)
 	pid := p.id
 	im := newImages(func(rawURL string) ([]byte, error) {
+		if xhsCovers {
+			rawURL = xhsPublicImageURL(rawURL)
+		}
 		u, err := url.Parse(strings.TrimSpace(rawURL))
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return nil, fmt.Errorf("plugin %s: invalid poster url", pid)
@@ -842,7 +849,11 @@ func (p *pluginApp) initImages(a *app) {
 				if referer != "" {
 					dreq.Header.Set("Referer", referer)
 				}
-				if dresp, derr := pluginDirectMediaClient().Do(dreq); derr == nil {
+				client := pluginDirectMediaClient()
+				if xhsCovers {
+					client = &http.Client{Transport: client.Transport, CheckRedirect: xhsCoverRedirect, Timeout: client.Timeout}
+				}
+				if dresp, derr := client.Do(dreq); derr == nil {
 					resp, err = dresp, nil
 				}
 			}
