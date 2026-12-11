@@ -1513,10 +1513,10 @@ const brandHoverLinger = 220 * time.Millisecond
 // when the active mode belongs to a multi-mode group. Keeping brand-switcher
 // as the first child of a zero-padded Row preserves exact X == a.brandMenuLeft().
 func (a *app) brandSwitcher(c *ui.Context) {
-	a.brandSwitcherWithSiblings(c, true)
+	a.brandSwitcherWithSiblings(c, true, false)
 }
 
-func (a *app) brandSwitcherWithSiblings(c *ui.Context, expandOnHover bool) {
+func (a *app) brandSwitcherWithSiblings(c *ui.Context, expandOnHover, iconOnly bool) {
 	var sibs []appMode
 	if g, ok := a.visibleModeGroupOf(a.mode); ok && expandOnHover && len(g.modes) > 1 {
 		for _, m := range g.modes {
@@ -1557,8 +1557,10 @@ func (a *app) brandSwitcherWithSiblings(c *ui.Context, expandOnHover bool) {
 		}
 		b.Children(func() {
 			ui.Image(c, a.brandLogo()).Size(22, 22)
-			ui.Text(c, tl(a.windowTitle())).FontSize(16).FontWeight(700).TextColor(pal.text).SingleLine()
-			ui.Icon(c, iconChevronDown).Size(13, 13).TextColor(onOff(a.brandMenuOpen || b.Hovered(), pal.text, pal.muted))
+			if !iconOnly {
+				ui.Text(c, tl(a.windowTitle())).FontSize(16).FontWeight(700).TextColor(pal.text).SingleLine()
+				ui.Icon(c, iconChevronDown).Size(13, 13).TextColor(onOff(a.brandMenuOpen || b.Hovered(), pal.text, pal.muted))
+			}
 		})
 		if b.Hovered() && !a.brandMenuOpen && len(sibs) > 0 {
 			a.brandHoverAt = now

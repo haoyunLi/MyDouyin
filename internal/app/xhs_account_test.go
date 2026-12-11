@@ -1,6 +1,7 @@
 package app
 
 import (
+	"github.com/egoist/mygo/ui"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -157,12 +158,20 @@ func TestXHSOfficialWebsiteUsesSharedDockAndReopensOriginalNotes(t *testing.T) {
 	if _, ok := tt.Find("网站菜单"); ok {
 		t.Fatal("compact header duplicates the website's mobile menu")
 	}
-	var right float32
-	for _, label := range []string{"切换模式", "返回", "刷新", "下载列表", "登录小红书"} {
-		bounds, ok := tt.Find(label)
-		if !ok || bounds.X < right || bounds.X+bounds.W > 540 {
-			t.Fatalf("compact header action %q overlaps or is clipped: %+v", label, bounds)
+	for _, rightInset := range []float32{0, 138} {
+		if rightInset > 0 {
+			// Keep room for the host's left controls as well in the macOS test window.
+			tt.SetSize(615, 760)
+			tt.SetTitleBar(ui.TitleBar{Right: rightInset})
+			tt.Frame()
 		}
-		right = bounds.X + bounds.W
+		var right float32
+		for _, label := range []string{"切换模式", "返回", "刷新", "下载列表", "登录小红书"} {
+			bounds, ok := tt.Find(label)
+			if !ok || bounds.X < right || bounds.X+bounds.W > float32(tt.Image().Bounds().Dx())-rightInset {
+				t.Fatalf("compact header action %q overlaps or is clipped: %+v (previous right %.0f, inset %.0f)", label, bounds, right, rightInset)
+			}
+			right = bounds.X + bounds.W
+		}
 	}
 }

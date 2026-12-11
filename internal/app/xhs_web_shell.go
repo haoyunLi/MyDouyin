@@ -40,12 +40,13 @@ func xhsRootAction(root pluginRootKind) string {
 
 func (a *app) xhsBrowserBar(c *ui.Context, p *pluginApp) {
 	w, _ := a.roomSize(c)
-	compact := w < 660
+	available := w - windowTitleBarRight(c)
+	compact := available < 660
 	ui.Row(c.Key("xhs-web-header")).Height(topBarHeight).Padding(0, 8, 0, brandBarLeft()).Gap(4).AlignItems(ui.Center).DragWindow().Children(func() {
 		if compact {
-			ui.Row(c.Key("xhs-web-brand")).Width(112).Clip().AlignItems(ui.Center).Children(func() { a.brandSwitcherWithSiblings(c, false) })
+			a.brandSwitcherWithSiblings(c, false, available < 500)
 		} else {
-			a.topLeft(c, "xhs-web-brand", func() { a.brandSwitcherWithSiblings(c, false) })
+			a.topLeft(c, "xhs-web-brand", func() { a.brandSwitcherWithSiblings(c, false, false) })
 		}
 		if iconButton(c.Key("xhs-web-back"), iconBack, 17, pal.muted, "返回").Clicked() {
 			a.xhsWebNavigate(p, "back")
