@@ -150,21 +150,21 @@ type pluginPlayer struct {
 	failedLines      map[string]bool
 	autoRetried      bool
 	pl               players
-	loading     bool
-	status      string
-	cancel      context.CancelFunc
-	loadGen     int
-	errMsg      string
-	paused      bool
-	resume      time.Duration
-	lastAt      time.Duration
-	knownDur    time.Duration
-	seekTo      time.Duration
-	seeking     bool
-	seekWait    seekWait
-	finished    bool
-	dragging    bool
-	dragAt      float32
+	loading          bool
+	status           string
+	cancel           context.CancelFunc
+	loadGen          int
+	errMsg           string
+	paused           bool
+	resume           time.Duration
+	lastAt           time.Duration
+	knownDur         time.Duration
+	seekTo           time.Duration
+	seeking          bool
+	seekWait         seekWait
+	finished         bool
+	dragging         bool
+	dragAt           float32
 
 	hud            hgStageHUD
 	lineOpen       bool
@@ -194,21 +194,21 @@ type pluginAudioPlayer struct {
 	m *media.Music
 }
 
-func (p *pluginAudioPlayer) Play()                       { p.m.Play() }
-func (p *pluginAudioPlayer) Pause()                      { p.m.Pause() }
-func (p *pluginAudioPlayer) Playing() bool               { return p.m.Playing() }
-func (p *pluginAudioPlayer) Close()                      { p.m.Close() }
-func (p *pluginAudioPlayer) Err() error                  { return p.m.Err() }
-func (p *pluginAudioPlayer) Size() (int, int)            { return 0, 0 }
-func (p *pluginAudioPlayer) Position() time.Duration     { return p.m.Position() }
-func (p *pluginAudioPlayer) Duration() time.Duration     { return p.m.Duration() }
-func (p *pluginAudioPlayer) Seeking() bool               { return false }
-func (p *pluginAudioPlayer) Seek(d time.Duration)        { p.m.Seek(d) }
-func (p *pluginAudioPlayer) SetVolume(v float64)         { p.m.SetVolume(v) }
-func (p *pluginAudioPlayer) SetMuted(muted bool)         { p.m.SetMuted(muted) }
-func (p *pluginAudioPlayer) SetSpeed(rate float64)       { p.m.SetSpeed(rate) }
-func (p *pluginAudioPlayer) SetLoudnessNorm(on bool)     { p.m.SetLoudnessNorm(on) }
-func (p *pluginAudioPlayer) Ended() bool                 { return p.m.Ended() }
+func (p *pluginAudioPlayer) Play()                   { p.m.Play() }
+func (p *pluginAudioPlayer) Pause()                  { p.m.Pause() }
+func (p *pluginAudioPlayer) Playing() bool           { return p.m.Playing() }
+func (p *pluginAudioPlayer) Close()                  { p.m.Close() }
+func (p *pluginAudioPlayer) Err() error              { return p.m.Err() }
+func (p *pluginAudioPlayer) Size() (int, int)        { return 0, 0 }
+func (p *pluginAudioPlayer) Position() time.Duration { return p.m.Position() }
+func (p *pluginAudioPlayer) Duration() time.Duration { return p.m.Duration() }
+func (p *pluginAudioPlayer) Seeking() bool           { return false }
+func (p *pluginAudioPlayer) Seek(d time.Duration)    { p.m.Seek(d) }
+func (p *pluginAudioPlayer) SetVolume(v float64)     { p.m.SetVolume(v) }
+func (p *pluginAudioPlayer) SetMuted(muted bool)     { p.m.SetMuted(muted) }
+func (p *pluginAudioPlayer) SetSpeed(rate float64)   { p.m.SetSpeed(rate) }
+func (p *pluginAudioPlayer) SetLoudnessNorm(on bool) { p.m.SetLoudnessNorm(on) }
+func (p *pluginAudioPlayer) Ended() bool             { return p.m.Ended() }
 
 func isPluginAudioPlayer(vp videoPlayer) bool {
 	_, ok := vp.(*pluginAudioPlayer)
@@ -2724,7 +2724,7 @@ func (a *app) pluginAudioStageCard(c *ui.Context, p *pluginApp, pl *pluginPlayer
 			}
 
 			if len(card.Genres) > 0 {
-				ui.Row(c.Key(prefix+"-audio-tags")).Gap(6).Justify(ui.Center).Wrap().PassThrough().Children(func() {
+				ui.Row(c.Key(prefix + "-audio-tags")).Gap(6).Justify(ui.Center).Wrap().PassThrough().Children(func() {
 					for i, g := range card.Genres[:min(3, len(card.Genres))] {
 						ui.Row(c.Key(fmt.Sprintf("%s-audio-tag:%d", prefix, i))).Height(21).PaddingX(8).Radius(6).
 							AlignItems(ui.Center).Background(ui.RGBA(255, 255, 255, 0.09)).PassThrough().Children(func() {
