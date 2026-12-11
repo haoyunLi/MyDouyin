@@ -17,13 +17,15 @@ func (a *app) hgAccountCapsule(c *ui.Context, nameW float32) {
 	au := &h.auth
 	if au.signedIn {
 		name := hgFirstNonEmpty(au.account.Name, "红果账号")
-		btn := ui.ButtonBase(c.Key("hg-account")).Height(32).Padding(0, 11, 0, 5).Gap(7).Radius(16).
+		btn := ui.ButtonBase(c.Key("hg-account")).Height(32).Padding(0, onOff(nameW > 0, float32(11), 5), 0, 5).Gap(7).Radius(16).
 			AlignItems(ui.Center).FocusRing(false).Label(tl(name))
 		on := au.accountOpen
 		btn.Background(onOff(on || btn.Hovered(), pal.pillHoverBg, pal.pillBg)).
 			Border(1, onOff(on, pal.accent.Alpha(0.5), pal.pillBorder)).Children(func() {
 			a.hgAvatar(c, h, au.account.AvatarURL, name, 22)
-			ui.Text(c, tl(name)).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+			if nameW > 0 {
+				ui.Text(c, tl(name)).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+			}
 		})
 		if btn.Clicked() {
 			au.accountOpen = !au.accountOpen

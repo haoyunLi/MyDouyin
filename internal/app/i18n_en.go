@@ -53,7 +53,13 @@ var enText = map[string]string{
 	"双语显示":          "Bilingual display",
 	"译文下方同时显示识别原文":  "Show the recognized original below the translation",
 	"AI 字幕双语显示开关":   "AI subtitles bilingual display toggle",
-	"无字幕时自动开启":      "Turn on automatically without subtitles",
+	"标准底部":          "Standard bottom",
+	"上移避让硬字幕":       "Raise above hard subs",
+	"大幅上移":          "Raise higher",
+	"字幕位置":          "Subtitle position",
+	"画面底部有内嵌硬字幕时可上移避让，减少遮挡": "Move subtitles higher to avoid overlapping burnt-in bottom subtitles",
+	"AI 字幕位置":  "AI subtitle position",
+	"无字幕时自动开启": "Turn on automatically without subtitles",
 	"视频没有自带字幕且上方接口已填好时自动启动（默认关闭，避免误消耗额度）": "Starts automatically when a video has no subtitles of its own and the API above is set up (off by default, so quota isn't used by accident)",
 	"无字幕时自动开启 AI 字幕":                          "Turn on AI subtitles automatically when there are no subtitles",
 	"自定义 AI 翻译接口（OpenAI 兼容 Chat Completions）": "Custom AI translation API (OpenAI-compatible Chat Completions)",
@@ -2526,9 +2532,12 @@ var enText = map[string]string{
 	// ../aisub/engine.go
 	"语音识别": "Speech recognition",
 	"语音识别和 AI 翻译接口连接成功": "Speech recognition and AI translation APIs connected",
-	"语音识别接口连接成功":        "Speech recognition API connected",
+	"语音识别和免费翻译连接成功":     "Speech recognition and free translation connected",
+	"语音识别可用，但内置免费翻译连接失败，请检查海外代理或改用自定义 AI 翻译": "Speech recognition works, but built-in free translation couldn't connect. Check your overseas proxy or switch to custom AI translation",
+	"语音识别接口连接成功": "Speech recognition API connected",
 	// ../aisub/session.go
-	"字幕翻译暂不可用，请检查翻译服务设置": "Subtitle translation is unavailable. Check the translation service settings",
+	"字幕翻译暂不可用，请检查翻译服务设置":  "Subtitle translation is unavailable. Check the translation service settings",
+	"当前片段识别失败，后续将自动恢复：%s": "Skipped a failed segment; recognition will resume automatically: %s",
 	// ../aisub/transcribe.go
 	"%s接口地址无效":               "%s API URL is invalid",
 	"%s请求已取消或超时（%w）":         "%s request canceled or timed out (%w)",
@@ -4174,6 +4183,11 @@ var enText = map[string]string{
 	"隐身模式已开启：鼠标移出窗口就隐藏并暂停，移回来就恢复":            "Stealth mode is on: the window vanishes and pauses as the pointer leaves it, and resumes as the pointer returns",
 	"开关隐身模式，在别的程序里也能按；隐身时鼠标移回窗口原来的位置也会出现":    "Turns stealth mode on or off, from other apps too. A hidden window also comes back as the pointer returns to where it was",
 	"隐身模式在别的程序里也生效，要带 %s、%s 或 %s，或者用 F1～F12": "Stealth mode's key works in other apps too, so it needs %s, %s or %s, or use F1–F12",
+
+	// 全局播放 / 暂停 (#531)
+	"全局播放 / 暂停": "Global play / pause",
+	"暂停或继续当前播放，不隐藏窗口；在别的程序里也能按":                   "Pauses or resumes current playback without hiding the window, from other apps too",
+	"全局播放 / 暂停在别的程序里也生效，要带 %s、%s 或 %s，或者用 F1～F12": "Global play / pause works in other apps too, so it needs %s, %s or %s, or use F1–F12",
 
 	"喜马拉雅": "Ximalaya",
 	"喜马拉雅 · 有声书 · 播客 · 榜单":           "Ximalaya · Audiobooks · Podcasts · Charts",

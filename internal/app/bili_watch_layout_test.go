@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -508,4 +509,156 @@ func TestBiliLivePip(t *testing.T) {
 	if a.pipOn {
 		t.Fatal("left the live room, 小窗 stays")
 	}
+}
+
+func TestBiliWindowsImmersiveDrawerClearsCaptionButtons(t *testing.T) {
+	t.Parallel()
+	newSeasonPlayingApp := func(t *testing.T) (*app, *ui.Tester) {
+		t.Helper()
+		svc := &stubBiliService{}
+		a, tt := newBiliPlayingApp(t, svc)
+		svc.detailFn = func(_ context.Context, bvid string) (bili.VideoDetail, error) {
+			v := bili.Video{AID: 300, BVID: bvid, CID: 3001, Title: "Windows标题栏避让测试", Duration: 2 * time.Minute}
+			return bili.VideoDetail{
+				Video: v,
+				Pages: []bili.Page{{CID: 3001, Index: 1, Part: "正片", Duration: 2 * time.Minute}},
+				Season: &bili.Season{
+					ID:    1,
+					Title: "测试合集",
+					Episodes: []bili.SeasonEpisode{
+						{AID: 300, BVID: bvid, CID: 3001, Title: "第一集", Duration: 2 * time.Minute},
+						{AID: 301, BVID: "BV1cm0000002", CID: 3002, Title: "第二集", Duration: 2 * time.Minute},
+					},
+				},
+			}, nil
+		}
+		a.biliLoadDetail(a.bili.player)
+		waitUntil(t, a, tt, "season loaded", func() bool { return a.bili.player.detail.Season != nil })
+		return a, tt
+	}
+
+	bars := []struct {
+		name string
+		bar  ui.TitleBar
+	}{
+		{"win56", ui.TitleBar{Height: 56, Right: 138, Bottom: 56}},
+		{"win36", ui.TitleBar{Height: 36, Right: 144, Bottom: 36}},
+	}
+	sizes := []struct {
+		w, h float32
+	}{
+		{960, 620},
+		{1100, 760},
+		{1280, 800},
+		{1920, 1080},
+	}
+
+	for _, b := range bars {
+		for _, sz := range sizes {
+			t.Run(fmt.Sprintf("%s_%dx%d", b.name, int(sz.w), int(sz.h)), func(t *testing.T) {
+				a, tt := newSeasonPlayingApp(t)
+				bp := a.bili.player
+				tt.SetSize(int(sz.w), int(sz.h))
+				tt.SetTitleBar(b.bar)
+
+				capW := max(b.bar.Right, float32(144))
+				capH := max(b.bar.Bottom, b.bar.Height, float32(36))
+				capX := sz.w - capW
+
+				a.biliWatchLayout = ""
+				bp.drawerInit = true
+				bp.drawerOpen = true
+				tt.Frame()
+				tt.Frame()
+				for _, label := range []string{"选集", "评论", "相关推荐", "弹幕"} {
+					r, ok := tt.Find(label)
+					if !ok {
+						t.Fatalf("classic tab %q not found at %vx%v", label, sz.w, sz.h)
+					}
+					if r.Y < topBarHeight {
+						t.Fatalf("classic tab %q at %+v sits above topBarHeight=%v", label, r, topBarHeight)
+					}
+					if rectsOverlap(r.X, r.Y, r.W, r.H, capX, 0, capW, capH) {
+						t.Fatalf("classic tab %q %+v overlaps Windows caption zone [%v..%v, 0..%v]", label, r, capX, sz.w, capH)
+					}
+				}
+
+				a.biliWatchLayout = "immersive"
+				bp.drawerOpen = true
+				bp.drawerTab = biliDrawerTabComments
+				tt.Frame()
+				tt.Frame()
+
+				closeRect, ok := tt.Find("收起侧栏")
+				if !ok {
+					t.Fatalf("immersive 收起侧栏 not found at %vx%v", sz.w, sz.h)
+				}
+				lineY := closeRect.Y + closeRect.H/2
+				for _, label := range []string{"详情", "选集", "评论", "推荐", "弹幕", "收起侧栏"} {
+					r, ok := tt.Find(label)
+					if !ok {
+						t.Fatalf("immersive control %q not found at %vx%v: %q", label, sz.w, sz.h, tt.Texts())
+					}
+					if r.X < 0 || r.Y < 0 || r.X+r.W > sz.w+0.5 || r.Y+r.H > sz.h+0.5 {
+						t.Fatalf("immersive control %q %+v overflows viewport %vx%v", label, r, sz.w, sz.h)
+					}
+					if r.Y > lineY || r.Y+r.H < lineY {
+						t.Fatalf("immersive control %q %+v wrapped off tab line y=%v", label, r, lineY)
+					}
+					if rectsOverlap(r.X, r.Y, r.W, r.H, capX, 0, capW, capH) {
+						t.Fatalf("immersive control %q %+v overlaps Windows caption zone [%v..%v, 0..%v]", label, r, capX, sz.w, capH)
+					}
+				}
+
+				if err := tt.Click("弹幕"); err != nil {
+					t.Fatalf("click 弹幕: %v", err)
+				}
+				tt.Frame()
+				if bp.drawerTab != biliDrawerTabDanmaku {
+					t.Fatalf("drawerTab = %d after clicking 弹幕, want %d", bp.drawerTab, biliDrawerTabDanmaku)
+				}
+
+				if err := tt.Click("收起侧栏"); err != nil {
+					t.Fatalf("click 收起侧栏: %v", err)
+				}
+				tt.Frame()
+				if bp.drawerOpen {
+					t.Fatal("drawer remained open after clicking 收起侧栏")
+				}
+			})
+		}
+	}
+
+	t.Run("macOS_preserves_geometry", func(t *testing.T) {
+		a, tt := newSeasonPlayingApp(t)
+		a.biliWatchLayout = "immersive"
+		a.bili.player.drawerOpen = true
+		tt.SetSize(1280, 800)
+		tt.SetTitleBar(ui.TitleBar{})
+		tt.Frame()
+		tt.Frame()
+
+		controls := []string{"详情", "选集", "评论", "推荐", "弹幕", "收起侧栏"}
+		want := make(map[string]ui.Rect, len(controls))
+		for _, label := range controls {
+			r, ok := tt.Find(label)
+			if !ok {
+				t.Fatalf("control %q missing with zero TitleBar", label)
+			}
+			want[label] = r
+		}
+
+		tt.SetTitleBar(ui.TitleBar{Height: 56, Left: 80, Bottom: 34})
+		tt.Frame()
+		tt.Frame()
+		for _, label := range controls {
+			got, ok := tt.Find(label)
+			if !ok {
+				t.Fatalf("control %q missing on macOS TitleBar", label)
+			}
+			if got != want[label] {
+				t.Fatalf("macOS TitleBar moved %q from %+v to %+v", label, want[label], got)
+			}
+		}
+	})
 }

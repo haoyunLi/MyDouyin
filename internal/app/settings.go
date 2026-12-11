@@ -2340,6 +2340,9 @@ func (a *app) settingsKeysBody(s *settingsUI) {
 			if id == actStealth {
 				desc = onOff(a.stealth.keyErr != "", a.stealth.keyErr, stealthKeyNote)
 			}
+			if id == actGlobalPlay {
+				desc = onOff(a.globalPlayErr != "", a.globalPlayErr, globalPlayKeyNote)
+			}
 			if matches(g.title, act.what, desc, a.bound(id).name) {
 				acts = append(acts, id)
 			}
@@ -2362,6 +2365,9 @@ func (a *app) settingsKeysBody(s *settingsUI) {
 					}
 					if id == actStealth {
 						desc = onOff(a.stealth.keyErr != "", a.stealth.keyErr, stealthKeyNote)
+					}
+					if id == actGlobalPlay {
+						desc = onOff(a.globalPlayErr != "", a.globalPlayErr, globalPlayKeyNote)
 					}
 					s.row(act.what, desc, func() {
 						b := ui.ButtonBase(c.Key("key-" + act.id)).FocusRing(false).Label(tl("修改" + act.what + "的快捷键"))

@@ -2919,7 +2919,17 @@ func (a *app) biliDrawer(c *ui.Context, b *biliApp, bp *biliPlayer, sideW float3
 	if !immersive && bp.drawerTab == biliDrawerTabDetail {
 		bp.drawerTab = biliDrawerTabComments
 	}
+	var captionTop float32
+	if immersive && !a.splitHorizontal() {
+		if tb := c.TitleBar(); tb.Right > 0 {
+			captionTop = max(tb.Bottom, tb.Height, 36)
+			ui.Box(c.Key("bili-drawer-caption")).Absolute().Top(4).Right(0).Width(sideW + 28).Height(captionTop).DragWindow()
+		}
+	}
 	drawer := a.panelWidth(ui.Column(c.Key("bili-drawer")).MinHeight(0).Radius(12).Clip(), sideW)
+	if captionTop > 0 {
+		drawer.MarginTop(captionTop)
+	}
 	drawer.Background(pal.raised).Border(1, pal.cardBorder).Children(func() {
 		if !a.commentsBelow {
 			sideResizer(c, "bili-drawer-resizer", "侧栏宽度分隔条", &a.biliDrawerW, &a.biliDrawerDrag, sideW)

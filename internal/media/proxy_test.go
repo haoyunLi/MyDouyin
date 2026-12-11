@@ -401,9 +401,11 @@ func TestStreamProxyCachesVODHeadAndStreamsTail(t *testing.T) {
 // the cached head runs out (#28): the bytes past it are already coming.
 func TestStreamProxyPlayFromStartDoesNotStallAfterHead(t *testing.T) {
 	t.Parallel()
-	const ttfb = 400 * time.Millisecond
+	const ttfb = 600 * time.Millisecond
+	var hits atomic.Int32
 	payload := bytes.Repeat([]byte("0123456789abcdef"), (2<<20)/16)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		time.Sleep(ttfb)
 		http.ServeContent(w, r, "clip.mp4", time.Unix(1700000000, 0), bytes.NewReader(payload))
 	}))
@@ -423,15 +425,23 @@ func TestStreamProxyPlayFromStartDoesNotStallAfterHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	rest, err := io.ReadAll(resp.Body)
-	if err != nil {
+	var firstPast [1]byte
+	if _, err := io.ReadFull(resp.Body, firstPast[:]); err != nil {
 		t.Fatal(err)
 	}
 	if waited := time.Since(start); waited >= ttfb/2 {
-		t.Fatalf("the bytes past the cached head took %v, the upstream's first-byte time is %v", waited, ttfb)
+		t.Fatalf("first byte past the cached head took %v, the upstream's first-byte time is %v", waited, ttfb)
 	}
+	tail, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest := append(firstPast[:], tail...)
 	if !bytes.Equal(rest, payload[vodHeadCacheSize:]) {
 		t.Fatalf("the bytes past the cached head differ: got %d bytes, want %d", len(rest), len(payload)-vodHeadCacheSize)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("upstream hits = %d, want 1", got)
 	}
 }
 
