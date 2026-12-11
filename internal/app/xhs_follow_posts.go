@@ -57,8 +57,10 @@ const info = row => {
   const links = [cover,title].map(a => a?.getAttribute('href') ? a.href : '').filter(h =>
     h && /\/(?:explore|discovery\/item|user\/profile\/[a-f0-9]{24})\/[a-f0-9]{24}\/?$/i.test(new URL(h).pathname));
   const notes = new Set(links.map(h=>new URL(h).pathname.replace(/\/$/,'').split('/').pop().toLowerCase()));
+  const artwork=coverFor(photo,notes.size===1 ? [...notes][0] : '');
+  if(artwork.pending)return null;
   return {link:links[0] || '', ambiguous:notes.size>1, title:(title?.textContent || photo?.alt || '').trim().slice(0,400),
-    cover:coverFor(photo,notes.size===1 ? [...notes][0] : '').url, byline:byline ? (byline.getAttribute('href') ? byline.href : '?') : '',
+    cover:artwork.url, byline:byline ? (byline.getAttribute('href') ? byline.href : '?') : '',
     video:!!cover?.querySelector('.play-icon'),
     width:Number(row.getAttribute('data-width')) || photo?.naturalWidth || 0,
     height:Number(row.getAttribute('data-height')) || photo?.naturalHeight || 0};
@@ -74,13 +76,13 @@ const xhsFollowPostsScript = `(() => {` + xhsPublishedDOM + `
   else if (base && active && !posted) result.status='unavailable';
   else if (grid && posted) {
     const rows = items();
-    result.rows = rows.slice(0,100).map(info);
+    result.rows = rows.slice(0,100).map(info).filter(Boolean);
     const end = grid.parentElement?.querySelector('.end-container,.no-more,[data-state=finished]');
     result.end = visible(end);
     const empty = Array.from(grid.parentElement?.querySelectorAll('.empty-container,.empty-state,.empty-content,.empty-box,[role=status]') || [])
       .some(e => visible(e) && /还没有|暂时没有|暂无|没有发布|no (posts|notes)|not posted/i.test(e.textContent||''));
-    if (rows.length) result.status='rows';
-    else if (empty || result.end) result.status='empty';
+    if (result.rows.length) result.status='rows';
+    else if (!rows.length && (empty || result.end)) result.status='empty';
   }
   return JSON.stringify(result);
 })()`
@@ -389,7 +391,7 @@ func xhsFollowCoverScript(card plugin.CatalogCard) string {
    const list=items();
    const matches=list.filter(row=>{
      const c=info(row);
-     if(c.ambiguous || c.title!==title || asset(c.cover)!==asset(image) || c.byline && profile(c.byline)!==owner)return false;
+     if(!c || c.ambiguous || c.title!==title || asset(c.cover)!==asset(image) || c.byline && profile(c.byline)!==owner)return false;
      const anchor=row.querySelector('a.cover');
      if(!anchor)return false;
      const href=anchor.getAttribute('href');

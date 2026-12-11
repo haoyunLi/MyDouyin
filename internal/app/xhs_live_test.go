@@ -105,10 +105,11 @@ const xhsLiveFixture = `
  document.body.innerHTML='<div class="search-layout__main"><section class="note-item"><a class="cover" href="/zh/search_result/'+id+'"><img alt="搜索结果"></a><span class="title">搜索结果</span></section></div>';
  history.replaceState({},'','/zh/search_result?keyword=摄影');
  const sharp='https://img.xhscdn.com/search-large.webp'
+ document.querySelector('.cover img').src='https://img.xhscdn.com/search!nc_n_webp_prv_1'
+ assert(JSON.parse(read(['search','','摄影','','','',owner,identity()])).status==='pending','search waits for the full cover')
  window.__INITIAL_STATE__.search={feeds:{value:[{id,noteCard:{cover:{urlDefault:sharp}}}]}}
- document.querySelector('.cover img').src='https://img.xhscdn.com/search-preview.webp'
  const search=JSON.parse(read(['search','','摄影','','','',owner,identity()]));
- assert(search.cards[0].poster_url===sharp,'search prefers the full cover')
+ assert(search.cards[0].poster_url===sharp && !search.cards[0].backdrop_url,'search only uses the full cover')
  assert(search.cards.length===1 && search.cards[0].id.endsWith('/search_result/'+id),'published search permalink');
  history.replaceState({},'',self)
  document.body.innerHTML='<div class="user-page"><span class="user-name">我</span><div class="reds-tabs-list"><button class="reds-tab-item sub-tab-list">笔记</button><button class="reds-tab-item sub-tab-list active">收藏</button></div><div class="feeds-tab-container"><div class="transform-container"><div class="tab-content-item static-layout"><div class="feeds-container" id="userPostedFeeds"><section class="note-item"><a class="cover" href="/explore/'+other+'">旧笔记</a></section></div></div><div class="tab-content-item"><div class="feeds-container"><section class="note-item"><a class="cover" href="/explore/'+id+'">我的收藏</a></section></div></div></div></div></div>'

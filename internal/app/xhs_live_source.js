@@ -148,6 +148,7 @@
   }
   if (!root && !name) return result('pending')
   const coverFor = coverResolver()
+  let waitingForCover = false
   const cards = all(root,'section.note-item').slice(0,160).map(n=>{
     const cover=n.querySelector('a.cover'), img=cover?.querySelector('img'), by=n.querySelector('a.author')
     const video=!!cover?.querySelector('.play-icon,video')
@@ -155,9 +156,14 @@
     const href=link(cover?.getAttribute('href'),note), preview=!href && !!image(img) && (kind==='profile'||kind==='mine') && !!name && /^((笔记|作品|帖子)|posts?|notes?)$/i.test(tabs.find(t=>t.selected)?.label || '');
     if (!href && !preview)return null
     const artwork=coverFor(img,href && new URL(href).pathname.match(note)?.[1])
+    if (artwork.pending) {
+      waitingForCover = true
+      return null
+    }
     return {id:href, title:text(n.querySelector('.title'))||img?.alt||'',remarks:text(by?.querySelector('.name'))||text(by)||name,author_url:link(by?.href,profile)||(preview?location.href:''),poster_url:artwork.url,backdrop_url:artwork.fallback,poster_aspect_ratio:img?.naturalHeight?img.naturalWidth/img.naturalHeight:0,content_kind:preview?'preview':(video?'video':'note'),playable:video}
   }).filter(Boolean)
+  if (waitingForCover && !cards.length && !users.length) return result('pending')
   if(kind==='search' && !cards.length && !users.length && !first(root,'.empty,.empty-container,.no-result,.no-results,.empty-state'))return result('pending')
-  const end=all(root?.parentElement,'.end-container,.no-more,.bottom-text,.end').some(e=>visible(e)&&/^(没有更多.*|已经到底了|no more.*)$/i.test(text(e)))
+  const end=!waitingForCover && all(root?.parentElement,'.end-container,.no-more,.bottom-text,.end').some(e=>visible(e)&&/^(没有更多.*|已经到底了|no more.*)$/i.test(text(e)))
   return result('ready',{end,url:location.href,name,avatar,description:bio,cards,users,tabs,followed:follows(follow),canFollow:!!follow})
 })

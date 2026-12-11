@@ -189,6 +189,11 @@ func xhsChangeDiscoveryChannel(parent context.Context, view xhsDiscoveryDocument
 const xhsCoverResolver = `(() => {
   const state=window.__INITIAL_STATE__ || {};
   const byID=new Map(), byImage=new Map();
+  // The placeholder and normal JPEG can both be 640 px wide. The
+  // published scene, not naturalWidth, distinguishes the blocky preview.
+  const web=s=>typeof s==='string' && /^https?:\/\//i.test(s);
+  const preview=s=>/![^/?#]*_prv(?:_|\.|$)/i.test(s.split(/[?#]/,1)[0]);
+  const usable=s=>web(s) && !preview(s);
   const array=v=>[v,v?.value,v?._value,v?._rawValue].find(Array.isArray) || [];
   const asset=raw=>{
     if(!raw)return '';
@@ -202,7 +207,8 @@ const xhsCoverResolver = `(() => {
       const card=row?.noteCard || row?.note_card || row;
       const cover=card?.cover;
       if(!cover)continue;
-      const url=cover.infoList?.find(v=>v.imageScene==='WB_DFT')?.url || cover.urlDefault;
+      const normal=cover.infoList?.find(v=>v.imageScene==='WB_DFT')?.url;
+      const url=[normal,cover.urlDefault].find(usable);
       if(!url)continue;
       if(row.id)byID.set(row.id,url);
       for(const source of [cover.urlPre,cover.urlDefault,url]){
@@ -212,14 +218,17 @@ const xhsCoverResolver = `(() => {
     }
   }
   return (img,id)=>{
-    const web=s=>typeof s==='string' && /^https?:\/\//i.test(s);
-    const dom=[img?.currentSrc,img?.src,img?.getAttribute('data-src')].find(web) || '';
+    const dom=[img?.currentSrc,img?.src,img?.getAttribute('data-src')].filter(web);
     const srcset=img?.getAttribute('data-srcset') || img?.srcset || '';
     const candidates=srcset.split(',').map(s=>s.trim().split(/\s+/))
       .filter(([u,d])=>web(u)&&/^\d+(?:\.\d+)?[wx]$/.test(d))
       .sort((a,b)=>parseFloat(b[1])-parseFloat(a[1]));
-    const normal=byID.get(id)||byImage.get(asset(dom))||candidates[0]?.[0]||img?.getAttribute('data-src');
-    return {url:web(normal)?normal:dom, fallback:dom && normal && normal!==dom?dom:''};
+    const published=byID.get(id) || dom.map(src=>byImage.get(asset(src))).find(Boolean);
+    const offered=[published,...candidates.map(([url])=>url),...dom].filter(web);
+    const sources=offered.filter(src=>!preview(src));
+    const url=sources[0] || '';
+    // Acknowledge the note only after the site replaces its placeholder.
+    return {url,fallback:sources.find(src=>src!==url) || '',pending:!url && offered.length>0};
   };
 })`
 
@@ -305,6 +314,7 @@ const xhsDiscoveryDOM = `(([op,arg,ids,reset,scroll])=>{
     const remarks=text(by?.querySelector('.name'))||text(by);
     const title=text(n.querySelector('.title'))||cover?.getAttribute('aria-label')||image?.alt||'';
     const artwork=coverFor(image,stable);
+    if(artwork.pending){extra=true;continue;}
     if(!title && !artwork.url)continue;
     const rect=cover.getBoundingClientRect(), laidOut=rect.width>=8 && rect.height>=8 && getComputedStyle(cover).visibility!=='hidden';
     const w=laidOut?rect.width:(Number(n.getAttribute('data-width'))||image?.naturalWidth||0);
@@ -317,7 +327,7 @@ const xhsDiscoveryDOM = `(([op,arg,ids,reset,scroll])=>{
       poster_url:artwork.url,backdrop_url:artwork.fallback,poster_aspect_ratio:w>0&&h>0?w/h:0,playable:video,content_kind:video?'video':'note'});
   }
   if(cards.length)return emit('ready',{...fields,key,cards,likes,hasMore:!end||extra});
-  if(end)return emit('end',fields);
+  if(end && !extra)return emit('end',fields);
   if(scroll){
     let n=grid.parentElement;
     while(n && n!==document.body && !(n.scrollHeight>n.clientHeight+1 && /auto|scroll/.test(getComputedStyle(n).overflowY)))n=n.parentElement;

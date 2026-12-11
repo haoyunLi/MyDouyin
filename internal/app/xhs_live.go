@@ -18,7 +18,8 @@ var xhsLiveSourceJS string
 
 var xhsLiveSource = strings.TrimSpace(xhsLiveSourceJS) + ".bind(null," + xhsCoverResolver + ")"
 
-const xhsGalleryImageEdge = 1600
+// Keep the full width of tall 640 px covers when cropping them into a tile.
+const xhsGalleryImageEdge = 2560
 
 type xhsViewportContextKey struct{}
 

@@ -49,12 +49,12 @@ func TestXHSDiscoveryRenderedDOM(t *testing.T) {
   const home='<div class="channel-container"><a class="channel active" id="homefeed_recommend">推荐</a><button class="channel" id="food">美食</button></div>';
   document.body.innerHTML='<style>.feeds-page{height:100px;overflow:auto}a.cover{display:block;width:120px;height:180px}</style><nav><a title="我" href="'+profile+'"><span class="nickname">测试账号</span></a></nav>'+home+'<div class="feeds-page"><div class="feeds-container">'+card('a',true)+card('a',true)+card('b')+'</div></div><section class="note-item"><a class="cover" href="'+note('d')+'">not a feed card</a></section>';
   const g=document.querySelector('.feeds-container'),feed=document.querySelector('.feeds-page'),tabs=[...document.querySelectorAll('.channel')];
-  const preview="https://img.xhscdn.com/feed!preview", full="https://img.xhscdn.com/feed!default";
+  const preview="https://img.xhscdn.com/feed!nc_n_nwebp_prv_1", full="https://img.xhscdn.com/feed!nc_n_nwebp_mw_1";
   g.querySelector('img').src=preview;
   window.__INITIAL_STATE__={...window.__INITIAL_STATE__,feed:{feeds:{_value:[{id:"a".repeat(24),noteCard:{cover:{urlPre:preview,infoList:[{imageScene:"WB_DFT",url:full}]}}}]}}};
   const batch=()=>read(['read','',null,false,false]);
   const artwork=batch().cards[0];
-  check(artwork.poster_url===full && artwork.backdrop_url===preview,'use full published cover even when the first DOM paint uses a preview');
+  check(artwork.poster_url===full && artwork.backdrop_url==='', 'never fall back to the blocky version of a published cover');
   const ack=p=>read(['ack',p.key,p.cards.map(c=>new URL(c.id).pathname.split('/').pop())]);
   let p=read(['read','',null,true,false]);
   check(p.status==='ready' && p.cards.length===2 && p.channels.length===2 && p.channels[0].selected && p.account.status==='ready','ordered discovery, account and categories');
@@ -64,7 +64,13 @@ func TestXHSDiscoveryRenderedDOM(t *testing.T) {
   check(ack(p).status==='ok','commit batch');
   check(read(['read','',null,false,true]).status==='scrolled' && feed.scrollTop>0,'normal feed scroll');
   g.insertAdjacentHTML('beforeend',card('c'));
+  const lazy=g.lastElementChild.querySelector('img');
+  lazy.src='https://img.xhscdn.com/next!nc_n_nwebp_prv_1?source=gallery';
+  check(batch().status==='pending','leave a preview-only note unacknowledged during hydration');
+  Object.defineProperty(lazy,'currentSrc',{value:lazy.src,configurable:true});
+  lazy.src='https://img.xhscdn.com/next!nc_n_nwebp_mw_1';
   p=batch();check(p.cards.length===1 && p.cards[0].title==='笔记 c','only new note on page two');
+  check(p.cards[0].poster_url===lazy.src && !p.cards[0].backdrop_url,'prefer a newly assigned full image over stale currentSrc');
   ack(p);check(batch().status==='pending','unchanged DOM is not another page or false end');
   feed.insertAdjacentHTML('beforeend','<div class="no-more">没有更多了</div>');check(batch().status==='end','explicit terminal state');
   feed.querySelector('.no-more').remove();

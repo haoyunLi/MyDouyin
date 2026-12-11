@@ -501,7 +501,7 @@ func (a *app) xhsGallery(c *ui.Context, p *pluginApp, key string, cards []plugin
 									if loaded := p.img.m[key]; loaded != nil && p.xhsDiscovery.open {
 										bmp = loaded.bmp
 									}
-									if p.xhsNativeSocial() && cover.InViewMargin(760) {
+									if p.xhsNativeSocial() && cover.InViewMargin(240, 0, 480, 0) {
 										lookahead = append(lookahead, card.PosterURL)
 									}
 								}
@@ -555,9 +555,11 @@ func (a *app) xhsGallery(c *ui.Context, p *pluginApp, key string, cards []plugin
 	})
 	// Issue visible requests first. Leave slots free for the next scroll frame.
 	for _, url := range lookahead {
-		if len(p.img.slots) >= cap(p.img.slots)/2 {
-			break
+		key := prefix + url
+		// Retain nearby covers even when new downloads are throttled. Otherwise
+		// a full queue can evict and re-fetch the same images every frame.
+		if p.img.m[key] != nil || len(p.img.slots) < cap(p.img.slots)/2 {
+			p.img.picture(key, url, edge, false)
 		}
-		p.img.picture(prefix+url, url, edge, false)
 	}
 }
