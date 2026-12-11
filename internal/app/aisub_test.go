@@ -279,7 +279,7 @@ func TestAISubWarningVisibleWithActiveCueAndVerticalOffset(t *testing.T) {
 		BaseURL: "http://127.0.0.1:8080/v1",
 		Model:   "whisper-1",
 	}
-	a.aiSub.on = true
+	a.setAISubEnabled(true)
 
 	tt := newTester(a)
 	tt.Frame()
