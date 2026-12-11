@@ -1288,7 +1288,7 @@ func (a *app) tvSyncMKVTracks(tp *tvPlayer) {
 	if tp.embedSubNum != 0 && !slices.ContainsFunc(subs, func(s media.SubtitleTrack) bool { return s.TrackNum == tp.embedSubNum }) {
 		tp.embedSubNum = 0
 	}
-	if len(subs) > 0 && tp.subIdx < 0 && !a.aiSub.on && !tp.embedSubAuto {
+	if len(subs) > 0 && tp.subIdx < 0 && !a.aiSub.manualOn && !tp.embedSubAuto {
 		tp.embedSubAuto = true
 		if pick := tvPickEmbeddedSubtitle(subs); pick != 0 {
 			tp.embedSubNum = pick
@@ -1970,7 +1970,7 @@ func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
 		}
 
 		subBottom := onOff(wantControls, float32(76), 28)
-		hasNative := tp.hasSubtitleActive()
+		hasNative := tp.subLoading || tp.hasSubtitleActive()
 		if !a.syncAndDrawAISubtitle(c, "tv", tp.aiSubSource(), at, tp.paused, hasNative, subBottom, bounds.H) {
 			a.tvSubtitleOverlay(c, tp, at, subBottom, bounds.H)
 		}
@@ -2816,7 +2816,7 @@ func (a *app) tvSubMenu(c *ui.Context, tp *tvPlayer) {
 	barMenu(c, "tv-sub-menu", btn, &tp.subMenuOpen, 300, func() {
 		if choice(c, "关闭字幕", !a.aiSub.on && !subOn).Clicked() {
 			tp.subMenuOpen = false
-			a.setAISubEnabled(false, key)
+			a.setAISubEnabled(false)
 			a.tvLoadSubtitle(tp, -1)
 			tp.embedSubNum = 0
 			tp.embedSubAuto = true
@@ -2834,7 +2834,7 @@ func (a *app) tvSubMenu(c *ui.Context, tp *tvPlayer) {
 				on := !a.aiSub.on && tp.embedSubNum == s.TrackNum
 				if tvEmbedSubChoice(c, s.TrackNum, title, n, on).Clicked() {
 					tp.subMenuOpen = false
-					a.setAISubEnabled(false, key)
+					a.preferNativeSubtitles(key)
 					if tp.embedSubNum != s.TrackNum {
 						a.tvSelectEmbeddedSubtitle(tp, s.TrackNum)
 					}
@@ -2847,7 +2847,7 @@ func (a *app) tvSubMenu(c *ui.Context, tp *tvPlayer) {
 				labels[label] = n
 				if tvSubChoice(c, i, label, n, !a.aiSub.on && tp.embedSubNum == 0 && i == tp.subIdx).Clicked() {
 					tp.subMenuOpen = false
-					a.setAISubEnabled(false, key)
+					a.preferNativeSubtitles(key)
 					if i != tp.subIdx || tp.embedSubNum != 0 {
 						a.tvLoadSubtitle(tp, i)
 					}
@@ -2859,7 +2859,7 @@ func (a *app) tvSubMenu(c *ui.Context, tp *tvPlayer) {
 				a.tvSearchOnlineSubs(tp)
 			}
 		}
-		a.aiSubMenuItems(c, "tv-sub", key, func() { tp.subMenuOpen = false }, func() { a.tvLoadSubtitle(tp, -1); tp.embedSubAuto = true })
+		a.aiSubMenuItems(c, "tv-sub", func() { tp.subMenuOpen = false }, func() { a.tvLoadSubtitle(tp, -1); tp.embedSubAuto = true })
 		a.subtitleSizeRow(c, "tv-sub-size")
 	})
 }
