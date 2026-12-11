@@ -1513,8 +1513,12 @@ const brandHoverLinger = 220 * time.Millisecond
 // when the active mode belongs to a multi-mode group. Keeping brand-switcher
 // as the first child of a zero-padded Row preserves exact X == a.brandMenuLeft().
 func (a *app) brandSwitcher(c *ui.Context) {
+	a.brandSwitcherWithSiblings(c, true)
+}
+
+func (a *app) brandSwitcherWithSiblings(c *ui.Context, expandOnHover bool) {
 	var sibs []appMode
-	if g, ok := a.visibleModeGroupOf(a.mode); ok && len(g.modes) > 1 {
+	if g, ok := a.visibleModeGroupOf(a.mode); ok && expandOnHover && len(g.modes) > 1 {
 		for _, m := range g.modes {
 			if m != a.mode {
 				sibs = append(sibs, m)

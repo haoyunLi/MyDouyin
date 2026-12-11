@@ -338,7 +338,10 @@ func (a *app) view(c *ui.Context) {
 		onArrow(c, ui.KeyDown, true, func() { a.tvStepEpisode(1) })
 		onArrow(c, ui.KeyUp, true, func() { a.tvStepEpisode(-1) })
 	}
-	if a.pluginPlaying() && !modalOpen && !textFocused {
+	if p := a.activePlugin(); p != nil && p.top() != nil && p.top().feed != nil && !p.top().reading && !modalOpen && !textFocused {
+		onArrow(c, ui.KeyDown, true, func() { a.xhsStep(p, 1) })
+		onArrow(c, ui.KeyUp, true, func() { a.xhsStep(p, -1) })
+	} else if a.pluginPlaying() && !modalOpen && !textFocused {
 		onArrow(c, ui.KeyDown, true, func() { a.pluginStepEpisode(1) })
 		onArrow(c, ui.KeyUp, true, func() { a.pluginStepEpisode(-1) })
 	}
@@ -3069,11 +3072,15 @@ func (a *app) panelWidth(panel ui.Element, w float32) ui.Element {
 const theaterDragH = 44
 
 // modeMinSize returns the non-player minimum window size for the active mode.
-// Standalone MyFanqie allows narrower windows so readers can place the novel
-// beside other apps on scaled screens (#433).
+// Reading and web layouts can reflow in a narrow standalone window.
 func (a *app) modeMinSize() (int, int) {
-	if a.mode == modeFanqie && (!a.split.on || a.split.detached) {
-		return fqMinWinW, minWinH
+	if !a.split.on || a.split.detached {
+		if a.activePlugin().xhsWebEnabled() {
+			return xhsWebMinWidth, minWinH
+		}
+		if a.mode == modeFanqie {
+			return fqMinWinW, minWinH
+		}
 	}
 	return minWinW, minWinH
 }

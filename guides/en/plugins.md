@@ -14,14 +14,11 @@ Starting in `v0.3.1`, MyDouyin ships a pure-Go TypeScript plugin runtime powered
 
 ---
 
-## First release: Dongpian plugin
+## RedNote on desktop
 
-**Dongpian** (`懂片帝`, plugin ID `dongpian`, CLI aliases `dp` / `mydongpian`) is the first site plugin published in the Plugin Market:
+Install **RedNote** in **Settings → Plugin Market** and open it under **Short video**. Explore lays out posts at their original proportions. Select Explore again to refresh the current channel. Open a post to read its text and browse the photos. Click a side margin or the back arrow to return to the same place. Scroll vertically over a playing video to switch to the next video in that list.
 
-- **Fast startup and automatic line fallback**: Quick first-frame playback with inline episode drawer expansion and automatic line switching on failure.
-- **Millisecond full danmaku**: Parses full millisecond-precision danmaku timelines and renders them natively over video.
-- **Isolated local data**: Saves plugin history and sessions locally (`dongpian-history.json`, `dongpian-session.json`) while syncing titles into global cross-mode history (`hub.json`).
-- **Direct links and AI subtitles**: Accepts `dongpian.ai/watch/...` links directly in search and works with desktop AI subtitles.
+Use the account button to sign in through RedNote. The toolbar displays the current viewer’s avatar and name when available. Following reads the official feed or the published posts of authors in the viewer’s following list. Me displays the current profile and available tabs. Likes, saves and follows use the active RedNote session. RedNote may request sign-in or verification for some content.
 
 ---
 

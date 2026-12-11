@@ -1,0 +1,24 @@
+{
+  "id": "xiaohongshu",
+  "version": "0.7.3",
+  "desktopView": "native_social",
+  "name": "MyXiaohongshu",
+  "label": "小红书",
+  "aliases": ["xhs", "rednote"],
+  "group": "short_video",
+  "icon": "icon.svg",
+  "iconPng": "icon.png",
+  "accentColor": "#E83152",
+  "entry": "plugin.ts",
+  "capabilities": ["home", "catalog", "search", "detail", "local_storage"],
+  "channels": [
+    { "id": "home", "title": "首页", "kind": "shelves" },
+    { "id": "catalog", "title": "笔记库", "kind": "grid" }
+  ],
+  "searchHint": "搜索小红书或粘贴分享链接",
+  "network": {
+    "baseUrl": "https://www.rednote.com",
+    "allowedHosts": ["xiaohongshu.com", "www.xiaohongshu.com", "rednote.com", "www.rednote.com", "xhslink.com", "xhslink.cn"],
+    "proxyPolicy": "system"
+  }
+}

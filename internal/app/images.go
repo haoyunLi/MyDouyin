@@ -49,16 +49,20 @@ func (p *picture) drop() {
 }
 
 const (
-	keepPictures    = 48
-	pictureBudget   = 12 << 20 // decoded pixels; GPU textures may hold another copy
-	commentFullEdge = 1600
-	wideCoverEdge   = 1760 // 精选's 16:9 cover, whole, for its big card
-	pictureEdge     = 720
-	coverEdge       = 640 // 精选's and 直播's covers whole: a card 2x wide needs about as much
-	thumbEdge       = 320
-	commentPicEdge  = 256
-	avatarEdge      = 160
-	emojiEdge       = 64
+	keepPictures  = 48
+	pictureBudget = 12 << 20 // decoded pixels; GPU textures may hold another copy
+	// A desktop gallery can display dozens of covers at once. Keep a bounded
+	// working set while its detail page covers the grid (see Bilibili #349).
+	galleryPictureKeep   = 80
+	galleryPictureBudget = 40 << 20
+	commentFullEdge      = 1600
+	wideCoverEdge        = 1760 // 精选's 16:9 cover, whole, for its big card
+	pictureEdge          = 720
+	coverEdge            = 640 // 精选's and 直播's covers whole: a card 2x wide needs about as much
+	thumbEdge            = 320
+	commentPicEdge       = 256
+	avatarEdge           = 160
+	emojiEdge            = 64
 )
 
 func newImages(fetch func(string) ([]byte, error), post func(func())) *images {

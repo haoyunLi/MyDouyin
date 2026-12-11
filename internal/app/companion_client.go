@@ -1183,6 +1183,7 @@ func (a *app) importPCCompanionFilesWithCleanup(files []companion.File, ds pcCom
 	if touched.plugins && a.plugins != nil {
 		for id, p := range a.plugins {
 			a.pluginSuspend(id)
+			a.xhsWebDestroy(p)
 			if p != nil && p.hist != nil {
 				_ = p.hist.Flush()
 			}

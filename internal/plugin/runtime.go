@@ -1,8 +1,8 @@
 package plugin
 
 import (
-	"context"
 	"cmp"
+	"context"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
@@ -67,6 +67,7 @@ type scriptInstance struct {
 	hist     *HistoryStore
 	compiled *compiledPlugin
 	net      *pluginNetHost
+	storage  pluginStorage
 
 	kvMu sync.RWMutex
 	kv   map[string]string
@@ -96,6 +97,12 @@ func newScriptInstance(m Manifest, cfg RuntimeConfig, hist *HistoryStore, compil
 	if err != nil {
 		return nil, err
 	}
+	if m.HasCapability(CapLocalStorage) {
+		if err := validatePluginID(m.ID); err != nil {
+			return nil, err
+		}
+		inst.storage.configure(cfg.ProfileDir, m.ID)
+	}
 	inst.net = netHost
 	return inst, nil
 }
@@ -114,7 +121,13 @@ func (s *scriptInstance) Reconfigure(cfg RuntimeConfig) error {
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = s.manifest.Network.BaseURL
 	}
-	return s.net.applyConfig(cfg)
+	if err := s.net.applyConfig(cfg); err != nil {
+		return err
+	}
+	if s.manifest.HasCapability(CapLocalStorage) {
+		s.storage.configure(cfg.ProfileDir, s.ID())
+	}
+	return nil
 }
 
 func (s *scriptInstance) Close() error {
@@ -258,7 +271,7 @@ func jsArgToString(r *moejs.Realm, args []moejs.Value, idx int) (string, error) 
 }
 
 func (s *scriptInstance) hostGlobals() map[string]any {
-	return map[string]any{
+	globals := map[string]any{
 		"config": moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
 			baseURL, proxyURL, _, direct := s.net.snapshotConfig()
 			return r.FromGo(map[string]any{
@@ -396,6 +409,11 @@ func (s *scriptInstance) hostGlobals() map[string]any {
 			return moejs.Undefined(), nil
 		}),
 	}
+	if s.manifest.HasCapability(CapLocalStorage) {
+		globals["storageGet"] = moejs.NativeFunc(s.storage.jsGet)
+		globals["storageSet"] = moejs.NativeFunc(s.storage.jsSet)
+	}
+	return globals
 }
 
 func resolveAgainstBase(baseURL, rawURL string) (*url.URL, error) {
