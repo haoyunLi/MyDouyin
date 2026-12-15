@@ -358,10 +358,10 @@ export async function detail(id: string) {
   return {card, description, images};
 }
 
-export function episodes(id: string, offset: number, limit: number) {
+export async function episodes(id: string, offset: number, limit: number) {
   if (!noteURL(id)) throw new Error("无效的笔记链接");
-  const card = savedFeed().find(c => c.id === id);
-  const entries = card?.content_kind === "gallery" ? [] : [{id, token: id, number: 1, title: card?.title || "视频"}];
+  const card = savedFeed().find(c => c.id === id) ?? (await readNote(id)).card;
+  const entries = card.content_kind === "video" ? [{id, token: id, number: 1, title: card.title || "视频"}] : [];
   return {episodes: entries.slice(offset, offset + limit), offset, limit, total_count: entries.length, has_more: false};
 }
 
