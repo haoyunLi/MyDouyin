@@ -1,10 +1,105 @@
 package plugin
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 	"testing/fstest"
 )
+
+func TestXiaohongshuFeedAfterAuthCheck(t *testing.T) {
+	const guest = `{"loggedIn":false}`
+	const member = `{"loggedIn":true,"userInfo":{"userId":"reader"}}`
+	const other = `{"loggedIn":true,"userInfo":{"userId":"other"}}`
+	const a = "111111111111111111111111"
+	const b = "222222222222222222222222"
+	page := func(user string, extra bool) *fstest.MapFile {
+		rows := `{"id":"` + a + `","noteCard":{"type":"normal"}}`
+		if extra {
+			rows += `,{"id":"` + b + `","noteCard":{"type":"video"}}`
+		}
+		html := `<a href="/explore/` + a + `"></a><a href="/explore/` + b + `"></a>` +
+			`<script>window.__INITIAL_STATE__={"user":` + user + `,"feed":{"feeds":[` + rows + `]}}</script>`
+		return &fstest.MapFile{Data: []byte(html)}
+	}
+	for _, tc := range []struct {
+		name, before, after string
+		keep                bool
+	}{
+		{"guest", guest, guest, true},
+		{"member", member, member, true},
+		{"signed in", guest, member, false},
+		{"switched", member, other, false},
+		{"unknown", member, "{}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inst, err := LoadDir("builtin/xiaohongshu", RuntimeConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inst.Close()
+			pages := fstest.MapFS{"zh": page(tc.before, false)}
+			inst.(*scriptInstance).net.tr.RegisterProtocol("https", http.NewFileTransportFS(pages))
+			if _, err := inst.AuthStatus(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			first, err := inst.HomeFeed(t.Context(), "")
+			if err != nil || first.NextCursor != a {
+				t.Fatalf("first: %+v, %v", first, err)
+			}
+			pages["zh"] = page(tc.after, false)
+			if _, err := inst.AuthStatus(t.Context()); (err != nil) != (tc.after == "{}") {
+				t.Fatalf("auth check: %v", err)
+			}
+			pages["zh"] = page(tc.after, true)
+			next, err := inst.HomeFeed(t.Context(), first.NextCursor)
+			if err != nil || len(next.Sections) != 1 || next.NextCursor != b {
+				t.Fatalf("next: %+v, %v", next, err)
+			}
+			cards := next.Sections[0].Cards
+			if tc.keep {
+				if len(cards) != 1 || cards[0].WorkID != b || next.Sections[0].ID == first.Sections[0].ID {
+					t.Fatalf("repeated visible section: %+v", next)
+				}
+				pages["zh"] = page(tc.after, false)
+				if _, err := inst.AuthStatus(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				pages["zh"] = page(tc.after, true)
+				refreshed, err := inst.HomeFeed(t.Context(), "")
+				if err != nil || refreshed.NextCursor != b {
+					t.Fatalf("refresh reused the login page: %+v, %v", refreshed, err)
+				}
+			} else if len(cards) != 2 || cards[0].WorkID != a {
+				t.Fatalf("reused another account's feed: %+v", next)
+			}
+		})
+	}
+}
+
+func TestXiaohongshuOpenGraphStreams(t *testing.T) {
+	inst, err := LoadDir("builtin/xiaohongshu", RuntimeConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	pages := fstest.MapFS{}
+	inst.(*scriptInstance).net.tr.RegisterProtocol("https", http.NewFileTransportFS(pages))
+	for i, tc := range []struct{ path, kind string }{
+		{"playlist.M3U8?x=1", "m3u8"}, {"clip.mp4?preview=seg.m4s", "mp4"}, {"clip.mp4?src=live.m3u8", "mp4"},
+		{"chunk.m4s", ""}, {"chunk.M4S?x=1", ""},
+	} {
+		id := fmt.Sprintf("%024x", i)
+		raw := "https://video.xhscdn.com/" + tc.path
+		html := `<meta property="og:video" content="` + raw + `"><meta property="og:video:type" content="video/mp4">` +
+			`<script>window.__INITIAL_STATE__={"noteDetailMap":{"` + id + `":{"note":{"type":"video"}}}}</script>`
+		pages["explore/"+id] = &fstest.MapFile{Data: []byte(html)}
+		stream, err := inst.ResolvePlayable(t.Context(), "https://www.rednote.com/explore/"+id, "")
+		if (err != nil) != (tc.kind == "") || stream.URLKind != tc.kind || tc.kind != "" && stream.StreamURL != raw {
+			t.Errorf("%s: got %q, %v, want %q", tc.path, stream.URLKind, err, tc.kind)
+		}
+	}
+}
 
 func TestXiaohongshuEpisodesOutsideHomeFeed(t *testing.T) {
 	inst, err := LoadDir("builtin/xiaohongshu", RuntimeConfig{})
