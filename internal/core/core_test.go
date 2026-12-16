@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,12 +165,33 @@ func TestSettingsPatchAndProxyValidation(t *testing.T) {
 	}
 }
 
+// Danmaku can be held to a few rows on a big TV screen (#748).
+func TestSettingsDanmakuLines(t *testing.T) {
+	c := startCore(t, Config{})
+	var s Settings
+	call(t, c, "GET", "/api/v1/settings", nil, &s)
+	if s.DanmakuLines != 0 {
+		t.Fatalf("default danmakuLines = %d, want 0 (fill the area)", s.DanmakuLines)
+	}
+	call(t, c, "PUT", "/api/v1/settings", map[string]any{"danmakuLines": 2}, &s)
+	for _, bad := range []int{-1, 99} {
+		if st := call(t, c, "PUT", "/api/v1/settings", map[string]any{"danmakuLines": bad}, nil); st != 400 {
+			t.Fatalf("danmakuLines %d: HTTP %d, want 400", bad, st)
+		}
+	}
+	call(t, c, "GET", "/api/v1/settings", nil, &s)
+	if s.DanmakuLines != 2 {
+		t.Fatalf("danmakuLines = %d, want 2", s.DanmakuLines)
+	}
+}
+
 func TestPickLANIP(t *testing.T) {
+	type lanIface = companion.LANInterface
 	const up = net.FlagUp | net.FlagBroadcast
 	iface := func(name string, flags net.Flags, ips ...string) lanIface {
-		i := lanIface{name: name, flags: flags}
+		i := lanIface{Interface: net.Interface{Name: name, Flags: flags}}
 		for _, ip := range ips {
-			i.addrs = append(i.addrs, &net.IPNet{IP: net.ParseIP(ip)})
+			i.IPv4 = append(i.IPv4, &net.IPNet{IP: net.ParseIP(ip)})
 		}
 		return i
 	}
@@ -231,40 +255,6 @@ func TestPickLANIP(t *testing.T) {
 	}
 }
 
-// Android denies apps net.Interfaces (#306); the ioctl listing must name the
-// same interfaces and IPv4 addresses where both work.
-func TestIfconfListsWhatNetInterfacesDoes(t *testing.T) {
-	got, err := ifconfIfaces()
-	if errors.Is(err, errors.ErrUnsupported) {
-		t.Skip("Linux and Android only")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]bool{}
-	all, _ := net.Interfaces()
-	for _, iface := range all {
-		addrs, _ := iface.Addrs()
-		for _, a := range addrs {
-			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil {
-				want[fmt.Sprintf("%s %s up=%v", iface.Name, n.IP, iface.Flags&net.FlagUp != 0)] = true
-			}
-		}
-	}
-	for _, iface := range got {
-		for _, a := range iface.addrs {
-			line := fmt.Sprintf("%s %s up=%v", iface.name, a.(*net.IPNet).IP, iface.flags&net.FlagUp != 0)
-			if !want[line] {
-				t.Errorf("ifconf %q not in net.Interfaces %v", line, want)
-			}
-			delete(want, line)
-		}
-	}
-	for line := range want {
-		t.Errorf("net.Interfaces %q missing from ifconf", line)
-	}
-}
-
 func TestPhoneRemotePushesEventsToTheTV(t *testing.T) {
 	c := startCore(t, Config{EnableRemoteWeb: true, DeviceName: "客厅电视"})
 	remote := c.Info().RemoteWebURL
@@ -274,6 +264,20 @@ func TestPhoneRemotePushesEventsToTheTV(t *testing.T) {
 	var health struct{ RemoteWebURL string }
 	if call(t, c, "GET", "/api/v1/health", nil, &health); health.RemoteWebURL != remote {
 		t.Fatalf("health remoteWebUrl = %q, want %q", health.RemoteWebURL, remote)
+	}
+	// A touch device opens the same page through loopback, even with Wi-Fi off.
+	local, err := url.Parse(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.Host = net.JoinHostPort("127.0.0.1", local.Port())
+	localResp, err := http.Get(local.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	localResp.Body.Close()
+	if localResp.StatusCode != http.StatusOK {
+		t.Fatalf("loopback remote: %d", localResp.StatusCode)
 	}
 	events := dialWS(t, c, "/api/v1/events")
 	// The QR code's URL serves the page, and the TV hears a phone opened it; a guess does not.
@@ -628,5 +632,71 @@ func TestCompanionPairSyncAndHandoff(t *testing.T) {
 	call(t, c, "GET", "/api/v1/companion/status", nil, &st)
 	if st["paired"] != true || st["online"] != true {
 		t.Fatalf("status = %v", st)
+	}
+}
+
+// A live play releases every older live session; a KeepLive play keeps a
+// live grid of up to maxMultiLiveSessions and releases the oldest beyond it.
+func TestLivePlayKeepsAGridOnlyWithKeepLive(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		keepLive bool
+		rooms    int
+		released []string
+	}{
+		{"default", false, 3, []string{"room-1", "room-2"}},
+		{"keepLive grid of 4", true, 4, nil},
+		{"keepLive 5th", true, 5, []string{"room-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := startCore(t, Config{})
+			var mu sync.Mutex
+			var released []string
+			c.modes[ModeLive] = &lazyMode{a: &stubLiveAdapter{
+				playFn: func(ctx context.Context, scope *PlayScope, req PlayRequest) (PlaySession, error) {
+					scope.OnRelease(func() {
+						mu.Lock()
+						released = append(released, req.ID)
+						mu.Unlock()
+					})
+					return PlaySession{ID: req.ID, IsLive: true, StreamURL: "http://127.0.0.1/" + req.ID}, nil
+				},
+			}}
+			for i := 1; i <= tc.rooms; i++ {
+				req := PlayRequest{Source: ModeLive, ID: fmt.Sprintf("room-%d", i), KeepLive: tc.keepLive}
+				if code := call(t, c, "POST", "/api/v1/play", req, nil); code != http.StatusOK {
+					t.Fatalf("play %s: HTTP %d", req.ID, code)
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(released, tc.released) {
+				t.Fatalf("released %v, want %v", released, tc.released)
+			}
+		})
+	}
+}
+
+// On iOS Start takes the process's HOME as it is, so dataDir must be the
+// os.UserConfigDir() the packages write under: Application Support. darwin
+// resolves os.UserConfigDir() as ios does.
+func TestIOSDataDirMustBeApplicationSupport(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "ios" {
+		t.Skip("os.UserConfigDir() follows HOME only on darwin and ios")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	support := filepath.Join(home, "Library", "Application Support")
+	other := filepath.Join(home, "Documents")
+	for _, d := range []string{support, other} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkIOSDataDir(support); err != nil {
+		t.Fatalf("Application Support rejected: %v", err)
+	}
+	if err := checkIOSDataDir(other); err == nil {
+		t.Fatal("dataDir outside Application Support accepted")
 	}
 }

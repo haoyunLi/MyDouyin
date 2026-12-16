@@ -15,6 +15,7 @@ import (
 	"douyin/internal/live"
 	"douyin/internal/live/douyu"
 	"douyin/internal/live/huya"
+	"douyin/internal/live/twitch"
 )
 
 type BiliBatchChecker interface {
@@ -22,6 +23,10 @@ type BiliBatchChecker interface {
 }
 
 type DouyinWSSigner func(ctx context.Context, realRoomID, userUniqueID, stub string) (string, error)
+
+// DouyinChatSender posts text to the Douyin room webRID as the signed-in user.
+// Douyin signs the request inside its own room page, so the app supplies it.
+type DouyinChatSender func(ctx context.Context, webRID, text string) (dy.LiveMessage, error)
 
 type Config struct {
 	HTTPClient   *http.Client
@@ -31,18 +36,25 @@ type Config struct {
 	Bili         bili.Service
 	Douyin       *dy.Client
 	DouyinWSSign DouyinWSSigner
+	DouyinChat   DouyinChatSender
 }
 
 type Hub struct {
 	httpClient   *http.Client
 	follows      *live.FollowStore
 	huya         *huya.Provider
+	huyaCookies  func() string
 	douyu        *douyu.Client
+	twitch       *twitch.Client
 	bili         bili.Service
 	dy           *dy.Client
 	douyinWSSign DouyinWSSigner
+	douyinChat   DouyinChatSender
 
 	providers map[live.Platform]live.Provider
+
+	twitchMu        sync.Mutex
+	twitchDownUntil time.Time // all-platform search leaves Twitch out until then (search.go)
 }
 
 func New(cfg Config) (*Hub, error) {
@@ -65,16 +77,20 @@ func New(cfg Config) (*Hub, error) {
 		httpClient:   hc,
 		follows:      follows,
 		huya:         hyProv,
+		huyaCookies:  cfg.HuyaCookies,
 		douyu:        dyuCli,
+		twitch:       twitch.NewClient(hc),
 		bili:         cfg.Bili,
 		dy:           cfg.Douyin,
 		douyinWSSign: cfg.DouyinWSSign,
+		douyinChat:   cfg.DouyinChat,
 	}
 	h.providers = map[live.Platform]live.Provider{
 		live.PlatformHuya:   hyProv,
 		live.PlatformDouyu:  &douyuProvider{c: dyuCli},
 		live.PlatformBili:   &biliProvider{h: h},
 		live.PlatformDouyin: &douyinProvider{h: h},
+		live.PlatformTwitch: h.twitch,
 	}
 	return h, nil
 }
@@ -89,6 +105,10 @@ func (h *Hub) Huya() *huya.Provider {
 
 func (h *Hub) Douyu() *douyu.Client {
 	return h.douyu
+}
+
+func (h *Hub) Twitch() *twitch.Client {
+	return h.twitch
 }
 
 func (h *Hub) Provider(p live.Platform) (live.Provider, bool) {
@@ -124,26 +144,76 @@ func (h *Hub) ConnectDanmaku(ctx context.Context, platform live.Platform, roomID
 	return pr.ConnectDanmaku(ctx, roomID, onMsg)
 }
 
+// CanSendDanmaku reports whether SendDanmaku can post to platform's rooms now:
+// Bilibili, Douyin, Huya and Douyu while signed in. Twitch only receives.
 func (h *Hub) CanSendDanmaku(platform live.Platform) bool {
-	return platform == live.PlatformBili && h.bili != nil && h.bili.LoggedIn()
+	switch platform {
+	case live.PlatformBili:
+		return h.bili != nil && h.bili.LoggedIn()
+	case live.PlatformDouyin:
+		return h.douyinChat != nil && h.dy.SignedIn()
+	case live.PlatformHuya:
+		return h.huya.CanChat()
+	case live.PlatformDouyu:
+		return h.douyu.CanChat()
+	}
+	return false
 }
 
-func (h *Hub) SendDanmaku(ctx context.Context, platform live.Platform, roomID, text string) error {
-	if platform != live.PlatformBili || h.bili == nil {
-		return errors.New("livehub: direct danmaku sending is only supported on Bilibili")
+// SendDanmaku posts text to roomID and returns the message as the room will
+// show it. A non-empty ID is the one the room's own push carries for it;
+// without one, only the push can show the message once.
+func (h *Hub) SendDanmaku(ctx context.Context, platform live.Platform, roomID, text string) (live.DanmakuMsg, error) {
+	roomID, text = strings.TrimSpace(roomID), strings.TrimSpace(text)
+	switch platform {
+	case live.PlatformHuya:
+		return h.huya.SendChat(ctx, roomID, text)
+	case live.PlatformDouyu:
+		sent, err := h.douyu.SendChat(ctx, roomID, text)
+		if err != nil {
+			return live.DanmakuMsg{}, err
+		}
+		return live.DanmakuMsg{Platform: platform, User: sent.User, Text: sent.Text, At: sent.At}, nil
+	case live.PlatformBili:
+		if h.bili == nil {
+			break
+		}
+		if !h.bili.LoggedIn() {
+			return live.DanmakuMsg{}, live.ErrChatSignedOut
+		}
+		rid, err := strconv.ParseInt(roomID, 10, 64)
+		if err != nil || rid <= 0 {
+			return live.DanmakuMsg{}, errors.New("livehub: invalid Bilibili room ID")
+		}
+		info, err := h.bili.LiveRoomInfo(ctx, rid)
+		if err == nil && info.RoomID > 0 {
+			rid = info.RoomID
+		}
+		if err := h.bili.SendLiveDanmaku(ctx, rid, text); err != nil {
+			return live.DanmakuMsg{}, err
+		}
+		return live.DanmakuMsg{Platform: platform, Text: text, At: time.Now()}, nil
+	case live.PlatformDouyin:
+		if h.douyinChat == nil {
+			break
+		}
+		if !h.dy.SignedIn() {
+			return live.DanmakuMsg{}, live.ErrChatSignedOut
+		}
+		if roomID == "" {
+			return live.DanmakuMsg{}, errors.New("livehub: missing Douyin room ID")
+		}
+		sent, err := h.douyinChat(ctx, roomID, text)
+		if err != nil {
+			return live.DanmakuMsg{}, err
+		}
+		msg := live.DanmakuMsg{Platform: platform, User: sent.User, Text: firstNonEmpty(sent.Text, text), At: time.Now()}
+		if sent.ID != 0 {
+			msg.ID = strconv.FormatUint(sent.ID, 10)
+		}
+		return msg, nil
 	}
-	if !h.bili.LoggedIn() {
-		return errors.New("请先登录 B 站账号")
-	}
-	rid, err := strconv.ParseInt(strings.TrimSpace(roomID), 10, 64)
-	if err != nil || rid <= 0 {
-		return errors.New("livehub: invalid Bilibili room ID")
-	}
-	info, err := h.bili.LiveRoomInfo(ctx, rid)
-	if err == nil && info.RoomID > 0 {
-		rid = info.RoomID
-	}
-	return h.bili.SendLiveDanmaku(ctx, rid, text)
+	return live.DanmakuMsg{}, fmt.Errorf("livehub: sending danmaku is not supported on %s", platform)
 }
 
 // CheckStatuses polls live status for channels in parallel: Bilibili numeric rooms
@@ -456,44 +526,44 @@ func (p *biliProvider) ResolveStream(ctx context.Context, req live.StreamRequest
 
 	lines := make([]live.Line, 0, len(pb.URLs))
 	activeIdx := 0
-	for i := range pb.URLs {
-		id := fmt.Sprintf("line-%d", i+1)
-		if req.LineID != "" && req.LineID == id {
-			activeIdx = i
-		}
-	}
 	for i, u := range pb.URLs {
 		id := fmt.Sprintf("line-%d", i+1)
-		proto := "hls"
-		if strings.Contains(strings.ToLower(u), ".flv") {
-			proto = "flv"
+		if req.LineID == id {
+			activeIdx = i
+		}
+		f := pb.Formats[u]
+		proto, name := "hls", "HLS"
+		switch f.Format {
+		case "flv":
+			proto, name = "flv", "FLV"
+		case "fmp4":
+			name = "HLS-fMP4"
+		case "ts":
+			name = "HLS-TS"
+		case "":
+			if path, _, _ := strings.Cut(u, "?"); strings.HasSuffix(strings.ToLower(path), ".flv") {
+				proto, name = "flv", "FLV"
+			}
+		}
+		if f.Codec != "" {
+			name += " " + strings.ToUpper(f.Codec)
 		}
 		lines = append(lines, live.Line{
 			ID:       id,
-			Label:    fmt.Sprintf("线路 %d", i+1),
+			Label:    fmt.Sprintf("%d · %s", i+1, name),
 			URL:      u,
 			Protocol: proto,
 			Headers:  headers,
-			Active:   i == activeIdx,
 		})
 	}
-	chosen := pb.URLs[activeIdx]
+	lines[activeIdx].Active = true
 	var flvURL, hlsURL string
-	if strings.Contains(strings.ToLower(chosen), ".flv") {
-		flvURL = chosen
-		for _, u := range pb.URLs {
-			if strings.Contains(strings.ToLower(u), ".m3u8") {
-				hlsURL = u
-				break
-			}
+	for _, line := range lines {
+		if line.Protocol == "flv" && (flvURL == "" || line.Active) {
+			flvURL = line.URL
 		}
-	} else {
-		hlsURL = chosen
-		for _, u := range pb.URLs {
-			if strings.Contains(strings.ToLower(u), ".flv") {
-				flvURL = u
-				break
-			}
+		if line.Protocol == "hls" && (hlsURL == "" || line.Active) {
+			hlsURL = line.URL
 		}
 	}
 	return live.StreamPlan{

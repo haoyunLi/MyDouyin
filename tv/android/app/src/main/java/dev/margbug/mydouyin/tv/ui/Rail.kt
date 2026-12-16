@@ -19,15 +19,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import dev.margbug.mydouyin.tv.ui.theme.TvIcons
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,12 +56,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import dev.margbug.mydouyin.tv.core.ChannelTab
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
+import dev.margbug.mydouyin.tv.ui.theme.TvIcons
+
+internal val LocalRailDrawerDismiss = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 /**
  * The collapsible left rail: 64dp of icons that widens to 210dp with labels while it holds focus.
@@ -69,7 +75,8 @@ import dev.margbug.mydouyin.tv.ui.theme.TvDims
 fun Rail(vm: AppViewModel, requester: FocusRequester, content: FocusRequester, modifier: Modifier = Modifier) {
     val isTv = LocalIsTv.current
     val focusManager = LocalFocusManager.current
-    var expanded by rememberSaveable { mutableStateOf(false) }
+    val inDrawer = LocalRailDrawerDismiss.current != null
+    var expanded by rememberSaveable { mutableStateOf(inDrawer) }
     val width by animateDpAsState(if (expanded) TvDims.railExpanded else TvDims.railCollapsed, tween(TvDims.FOCUS_ANIM_MS), label = "rail")
     val interaction = if (isTv) Modifier
         .focusRequester(requester)
@@ -120,9 +127,13 @@ fun Rail(vm: AppViewModel, requester: FocusRequester, content: FocusRequester, m
             .padding(start = overscanH, top = overscanV, bottom = overscanV)
             .then(interaction),
     ) {
-        Column(Modifier.width(width).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val scrollWholeRail = !isTv && !inDrawer
+        val scroll = if (scrollWholeRail) Modifier.verticalScroll(rememberScrollState()) else Modifier
+        Column(Modifier.width(width).fillMaxHeight().then(scroll), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (!isTv) {
-                RailItem(TvIcons.Menu, if (expanded) "收起导航" else "展开导航", expanded) { expanded = !expanded }
+                RailItem(TvIcons.Menu, if (expanded) "收起导航" else "展开导航", expanded) {
+                    if (!inDrawer) expanded = !expanded
+                }
             }
             RailItem(TvIcons.Search, "搜索", expanded, selected = vm.page == Page.SEARCH,
                 onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.SEARCH) },
@@ -138,20 +149,26 @@ fun Rail(vm: AppViewModel, requester: FocusRequester, content: FocusRequester, m
             )
             Box(Modifier.padding(vertical = 4.dp, horizontal = 12.dp).fillMaxWidth().height(1.dp).background(TvColors.border))
             val channels = vm.channels.valueOrNull.orEmpty()
-            LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                itemsIndexed(channels, key = { i, tab -> "${tab.id}:$i" }) { _, tab ->
-                    RailItem(
-                        icon = TvIcons.Movie,
-                        label = tab.title,
-                        expanded = expanded,
-                        selected = vm.page == Page.FEED && vm.channelId == tab.id,
-                        glyph = tab.title.take(1),
-                        onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.CHANNEL) },
-                        afterPointerClick = ::leaveRailAfterPointerClick,
-                    ) {
-                        vm.selectChannel(tab)
-                        enterContent()
-                    }
+            val channelItem: @Composable (ChannelTab) -> Unit = { tab ->
+                RailItem(
+                    icon = TvIcons.Movie,
+                    label = tab.title,
+                    expanded = expanded,
+                    selected = vm.page == Page.FEED && vm.channelId == tab.id,
+                    glyph = tab.title.take(1),
+                    onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.CHANNEL) },
+                    afterPointerClick = ::leaveRailAfterPointerClick,
+                ) {
+                    vm.selectChannel(tab)
+                    enterContent()
+                }
+            }
+            if (scrollWholeRail) {
+                channels.forEach { channelItem(it) }
+                Spacer(Modifier.weight(1f))
+            } else {
+                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    itemsIndexed(channels, key = { i, tab -> "${tab.id}:$i" }) { _, tab -> channelItem(tab) }
                 }
             }
             if (modeSupportsAccount(vm.mode, vm.modeInfo())) {
@@ -256,6 +273,7 @@ private fun RailItem(
     val accent = LocalAccent.current
     val isTv = LocalIsTv.current
     var focused by remember { mutableStateOf(false) }
+    val dismissDrawer = LocalRailDrawerDismiss.current
     val touchLabel = if (isTv) Modifier else Modifier.semantics { contentDescription = label }
     val itemInk = when {
         focused -> TvColors.focusText
@@ -263,7 +281,10 @@ private fun RailItem(
         else -> TvColors.text
     }
     TvSurface(
-        onClick = onClick,
+        onClick = {
+            onClick()
+            dismissDrawer?.invoke()
+        },
         onFocus = {
             focused = it
             onFocus?.invoke(it)

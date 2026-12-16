@@ -1,5 +1,13 @@
 package dev.margbug.mydouyin.tv.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.PersistableBundle
+import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -14,6 +22,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,7 +40,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -48,6 +60,8 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
@@ -56,6 +70,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import dev.margbug.mydouyin.tv.core.ChannelKind
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
@@ -70,19 +88,52 @@ import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
 import dev.margbug.mydouyin.tv.remote.RemoteKey
+import dev.margbug.mydouyin.tv.ui.designsystem.PhoneFrostedToast
+import dev.margbug.mydouyin.tv.ui.designsystem.PhoneSwipeBackContainer
+import dev.margbug.mydouyin.tv.ui.phone.LocalPhoneSheetHost
+import dev.margbug.mydouyin.tv.ui.phone.PhoneAccountSheet
+import dev.margbug.mydouyin.tv.ui.phone.PhoneSheetHost
+import dev.margbug.mydouyin.tv.ui.phone.PhoneBrowseScreen
+import dev.margbug.mydouyin.tv.ui.phone.PhoneDockBottomClearance
+import dev.margbug.mydouyin.tv.ui.phone.EmbeddedPhoneShortFeed
+import dev.margbug.mydouyin.tv.ui.phone.PhoneLibraryScreen
+import dev.margbug.mydouyin.tv.ui.phone.PhoneLoginSheet
+import dev.margbug.mydouyin.tv.ui.phone.PhoneRemoteSheet
+import dev.margbug.mydouyin.tv.ui.phone.PhoneModeDeckSheet
+import dev.margbug.mydouyin.tv.ui.phone.PhoneSearchScreen
+import dev.margbug.mydouyin.tv.ui.phone.PhoneShell
+import dev.margbug.mydouyin.tv.ui.phone.TabletSidebarShell
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.MyDouyinTvTheme
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
 import dev.margbug.mydouyin.tv.ui.theme.accentOf
+import dev.margbug.mydouyin.tv.ui.theme.onAccentInkOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun AppRoot(vm: AppViewModel, onExit: () -> Unit = vm::exitForSleep) {
     val isTv = LocalIsTv.current
     val darkTheme = vm.themeMode.isDark(isSystemInDarkTheme())
-    MyDouyinTvTheme(accentOf(vm.mode, vm.modeInfo()), darkTheme = darkTheme) {
-        CompositionLocalProvider(LocalImageLoader provides vm.imageLoader, LocalCoverUrl provides vm::coverUrl) {
-            Box(Modifier.fillMaxSize().background(TvColors.ground)) {
+    SideEffect { vm.setTouchRouting(!isTv) }
+    MyDouyinTvTheme(
+        accent = accentOf(vm.mode, vm.modeInfo(), darkTheme),
+        darkTheme = darkTheme,
+        onAccent = onAccentInkOf(vm.mode, darkTheme),
+    ) {
+        // The touch form factor is decided once for the whole window, above every layer and overlay
+        // ([touchLayoutFor]): a phone stays a phone in landscape.
+        BoxWithConstraints(Modifier.fillMaxSize().background(TvColors.ground)) {
+            val touchLayout = touchLayoutFor(maxWidth, maxHeight)
+            val compactTouch = !isTv && touchLayout == TouchLayout.Phone
+            CompositionLocalProvider(
+                LocalImageLoader provides vm.imageLoader,
+                LocalCoverUrl provides vm::coverUrl,
+                LocalTouchLayout provides touchLayout,
+                LocalCompactTouch provides compactTouch,
+            ) {
                 when (val core = vm.core) {
                     CoreUi.Starting -> StatusMessage("正在启动 MyDouyin 内核…", Modifier.align(Alignment.Center))
                     is CoreUi.Missing -> CoreProblem(
@@ -94,7 +145,12 @@ fun AppRoot(vm: AppViewModel, onExit: () -> Unit = vm::exitForSleep) {
                     is CoreUi.Crashed -> CoreProblem("内核上次启动时崩溃了", core.report, vm::startCore, log = true)
                     CoreUi.Ready -> ReadyRoot(vm, onExit)
                 }
-                ToastHost(vm.toast, Modifier.align(Alignment.BottomCenter).then(if (isTv) Modifier else Modifier.safeDrawingPadding()))
+                val overDock = compactTouch && vm.remote is RemoteState.Browse && !(vm.immersiveBrowseChrome && vm.page == Page.FEED)
+                ToastHost(
+                    vm.toast,
+                    Modifier.align(Alignment.BottomCenter).then(if (isTv) Modifier else Modifier.safeDrawingPadding()),
+                    bottomExtra = if (overDock) PhoneDockBottomClearance - 16.dp else 0.dp,
+                )
             }
         }
     }
@@ -163,28 +219,45 @@ private fun ReadyRoot(vm: AppViewModel, onExit: () -> Unit) {
 
     val webLoginOpen = vm.webLogin != null
     val browseVisible = base is RemoteState.Browse || base is RemoteState.ModePicker
+    val sheetHost = remember { PhoneSheetHost() }
     if (browseVisible) {
         holder.SaveableStateProvider("browse") {
-            BrowseLayout(vm, railFocus, contentFocus, blocked = remote !is RemoteState.Browse || sleepExpired || webLoginOpen)
+            CompositionLocalProvider(LocalPhoneSheetHost provides sheetHost) {
+                BrowseLayout(vm, railFocus, contentFocus, blocked = remote !is RemoteState.Browse || sleepExpired || webLoginOpen)
+            }
         }
+        // Sheets opened from the tab screens, above the phone dock.
+        val sheet = sheetHost.sheet
+        if (!isTv && sheet != null) sheet()
     }
     if (remote is RemoteState.ModePicker) ModePickerOverlay(vm)
-    if (base == RemoteState.DetailSheet) holder.SaveableStateProvider("detail") { DetailScreen(vm, blocked = remote is RemoteState.Modal || sleepExpired || webLoginOpen) }
-    if (base == RemoteState.CreatorSheet) holder.SaveableStateProvider("creator") { CreatorScreen(vm, blocked = remote is RemoteState.Modal || sleepExpired || webLoginOpen) }
+    val pageBlocked = remote is RemoteState.Modal || sleepExpired || webLoginOpen
+    // Swiping a page back reveals the tabs under it when it is the only page on the stack.
+    val browseUnderlay: @Composable () -> Unit = {
+        holder.SaveableStateProvider("browse") { BrowseLayout(vm, railFocus, contentFocus, blocked = true) }
+    }
+    if (base == RemoteState.DetailSheet) holder.SaveableStateProvider("detail") {
+        SwipeBackPage(vm, enabled = !pageBlocked, underlay = browseUnderlay) { DetailScreen(vm, blocked = pageBlocked) }
+    }
+    if (base == RemoteState.CreatorSheet) holder.SaveableStateProvider("creator") {
+        SwipeBackPage(vm, enabled = !pageBlocked, underlay = browseUnderlay) { CreatorScreen(vm, blocked = pageBlocked) }
+    }
     if (base is RemoteState.LongPlayer) MyDouyinTvTheme(LocalAccent.current, darkTheme = true) { LongPlayerScreen(vm, base) }
     if (base is RemoteState.ShortFeed) MyDouyinTvTheme(LocalAccent.current, darkTheme = true) { ShortFeedScreen(vm, base) }
     if (base is RemoteState.Reader) ReaderScreen(vm, base)
     if (remote is RemoteState.Modal) {
         when (remote.kind) {
-            ModalKind.PHONE_REMOTE -> PhoneRemoteModal(vm)
-            ModalKind.LOGIN -> LoginModal(vm)
-            ModalKind.LOGOUT -> AccountModal(vm)
+            ModalKind.PHONE_REMOTE -> if (isTv) PhoneRemoteModal(vm) else PhoneRemoteSheet(vm)
+            ModalKind.LOGIN -> if (isTv) LoginModal(vm) else PhoneLoginSheet(vm)
+            ModalKind.LOGOUT -> if (isTv) AccountModal(vm) else PhoneAccountSheet(vm)
             ModalKind.SLEEP_TIMER -> SleepTimerModal(vm)
             ModalKind.CONTEXT_MENU -> ContextMenuModal(vm, remote.returnTo)
             ModalKind.DYNAMIC_POST -> DynamicPostModal(vm)
         }
     }
     WebLoginDialog(vm)
+    VerifyDialog(vm)
+    DiagnosticsDialog(vm)
     if (sleepExpired) {
         SleepExpiredOverlay(
             onContinue = vm::dismissSleepExpired,
@@ -193,14 +266,24 @@ private fun ReadyRoot(vm: AppViewModel, onExit: () -> Unit) {
     }
 }
 
+/** On a phone, a pushed page follows a left-edge swipe back; [underlay] shows beneath it when it is the last page. */
+@Composable
+private fun SwipeBackPage(vm: AppViewModel, enabled: Boolean, underlay: @Composable () -> Unit, content: @Composable () -> Unit) {
+    if (!LocalCompactTouch.current) return content()
+    PhoneSwipeBackContainer(
+        onBack = { vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN)) },
+        enabled = enabled,
+        underlay = if (vm.phoneNav.depth <= 1) underlay else null,
+        content = content,
+    )
+}
+
 @Composable
 private fun BrowseLayout(vm: AppViewModel, railFocus: FocusRequester, contentFocus: FocusRequester, blocked: Boolean) {
     if (!LocalIsTv.current) {
-        Row(Modifier.fillMaxSize().safeDrawingPadding()) {
-            Rail(vm, railFocus, contentFocus)
-            Box(Modifier.weight(1f).fillMaxSize().padding(start = 8.dp, end = 12.dp, top = 8.dp)) {
-                ContentPane(vm)
-            }
+        when (LocalTouchLayout.current) {
+            TouchLayout.Phone -> PhoneShell(vm) { ContentPane(vm) }
+            TouchLayout.Tablet -> TabletSidebarShell(vm) { ContentPane(vm) }
         }
         return
     }
@@ -253,6 +336,15 @@ private fun BrowseLayout(vm: AppViewModel, railFocus: FocusRequester, contentFoc
 @Composable
 private fun ContentPane(vm: AppViewModel) {
     val feedHolder = rememberSaveableStateHolder()
+    // Phones and tablets never fall back to the TV panes.
+    if (!LocalIsTv.current) when (vm.page) {
+        Page.FEED -> return feedHolder.SaveableStateProvider("${vm.mode.id}/${vm.channelId}") {
+            PhoneBrowseScreen(vm, embeddedShortFeed = { mode, cards -> EmbeddedPhoneShortFeed(vm, mode, cards) })
+        }
+        Page.SEARCH -> return PhoneSearchScreen(vm)
+        Page.HISTORY -> return PhoneLibraryScreen(vm)
+        else -> Unit
+    }
     when (vm.page) {
         Page.SEARCH -> SearchPane(vm)
         Page.HISTORY -> HistoryPane(vm)
@@ -278,7 +370,6 @@ private fun ContentPane(vm: AppViewModel) {
 internal val MODE_PICKER_CARD_WIDTH = 148.dp
 internal val MODE_PICKER_CARD_HEIGHT = 124.dp
 internal val MODE_PICKER_SUB_PILL_HEIGHT_TV = 32.dp
-internal val MODE_PICKER_SUB_PILL_HEIGHT_TOUCH = 36.dp
 internal val MODE_PICKER_SUB_PILL_GAP = 6.dp
 internal val MODE_PICKER_H_SPACING = 16.dp
 internal val MODE_PICKER_V_SPACING = 14.dp
@@ -322,20 +413,28 @@ private fun modeStatusText(info: ModeInfo): String = when {
 
 @Composable
 private fun ModePickerOverlay(vm: AppViewModel) {
-    val isTv = LocalIsTv.current
+    // Phones and tablets (either orientation) get the mode deck sheet; only TV keeps the focus grid.
+    if (!LocalIsTv.current) {
+        PhoneModeDeckSheet(vm) { vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN)) }
+        return
+    }
+    TvModePickerOverlay(vm)
+}
+
+@Composable
+private fun TvModePickerOverlay(vm: AppViewModel) {
     val groups = ModeGroup.visibleGroups(vm.hiddenModes, vm.modes)
     val requesters = remember(groups) { groups.associateWith { FocusRequester() } }
     val targetGroup = modePickerInitialFocusGroup(groups, vm.mode, vm.modes)
     val targetFocus = targetGroup?.let { requesters[it] }
     val fallbackFocus = groups.firstOrNull()?.let { requesters[it] }
-    val subPillHeight = if (isTv) MODE_PICKER_SUB_PILL_HEIGHT_TV else MODE_PICKER_SUB_PILL_HEIGHT_TOUCH
     fun pick(m: Mode) {
         vm.chooseMode(m)
         vm.intent(UiIntent.ModeChosen)
     }
     OverlayFrame(TvColors.ground.copy(alpha = if (TvColors.isDark) 0.90f else 0.95f), { vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN)) }) {
         BoxWithConstraints(contentAlignment = Alignment.Center) {
-            val padH = if (isTv) 8.dp else 4.dp
+            val padH = 8.dp
             val rows = modePickerGroupRows(groups, maxWidth - padH * 2)
             Column(
                 modifier = Modifier
@@ -366,7 +465,7 @@ private fun ModePickerOverlay(vm: AppViewModel) {
                                     vm = vm,
                                     group = group,
                                     requester = requesters.getValue(group),
-                                    subPillHeight = subPillHeight,
+                                    subPillHeight = MODE_PICKER_SUB_PILL_HEIGHT_TV,
                                     onPick = ::pick,
                                 )
                             }
@@ -376,7 +475,7 @@ private fun ModePickerOverlay(vm: AppViewModel) {
             }
         }
     }
-    if (isTv) LaunchedEffect(targetGroup) {
+    LaunchedEffect(targetGroup) {
         if (targetFocus != null) {
             repeat(3) {
                 withFrameNanos { }
@@ -536,6 +635,7 @@ internal fun OverlayFrame(
     onClose: () -> Unit,
     alignment: Alignment = Alignment.Center,
     dismissOnBackdropClick: Boolean = true,
+    touchPadding: Dp = 16.dp,
     content: @Composable () -> Unit,
 ) {
     val isTv = LocalIsTv.current
@@ -566,7 +666,7 @@ internal fun OverlayFrame(
         } else {
             Box(backdrop.pointerInput(Unit) { detectTapGestures {} })
         }
-        Box(if (isTv) Modifier else Modifier.safeDrawingPadding().padding(16.dp), contentAlignment = alignment) {
+        Box(if (isTv) Modifier else Modifier.safeDrawingPadding().padding(touchPadding), contentAlignment = alignment) {
             content()
         }
     }
@@ -578,7 +678,7 @@ private fun ModalFrame(title: String, onClose: () -> Unit, content: @Composable 
     val isTv = LocalIsTv.current
     OverlayFrame(TvColors.scrim, onClose) {
         Column(
-            Modifier.width(620.dp).background(TvColors.surface, RoundedCornerShape(20.dp))
+            Modifier.widthIn(max = 620.dp).fillMaxWidth().background(TvColors.surface, RoundedCornerShape(20.dp))
                 .border(1.dp, TvColors.border, RoundedCornerShape(20.dp))
                 .pointerInput(Unit) { detectTapGestures {} }
                 .then(if (isTv) Modifier else Modifier.verticalScroll(rememberScrollState()))
@@ -602,10 +702,111 @@ private fun ModalFrame(title: String, onClose: () -> Unit, content: @Composable 
 @Composable
 private fun AccountModal(vm: AppViewModel) {
     val mode = vm.accountMode
+    val isTv = LocalIsTv.current
     ModalFrame(vm.modeInfo(mode).label, vm::closeModal) {
-        val account = vm.auth.modes[mode.id]?.account.orEmpty()
-        Text(account.ifBlank { "已登录" }, color = TvColors.text)
-        PillButton("退出登录", { vm.logout(mode) })
+        val saved = vm.savedAccounts
+        if (saved.isEmpty()) {
+            val account = vm.auth.modes[mode.id]?.account.orEmpty()
+            Text(account.ifBlank { "已登录" }, color = TvColors.text)
+            PillButton("退出登录", { vm.logout(mode) })
+            return@ModalFrame
+        }
+        // Several logins kept (#758): one tap switches, 移除 forgets one, 添加账号 signs another in.
+        Text("点账号即可切换，切换后重新加载推荐与媒体库", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
+        saved.forEach { a ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                PillButton(
+                    listOf(a.name, a.handle).filter { it.isNotBlank() }.distinct().joinToString(" · "),
+                    { if (!a.active) vm.switchAccount(mode, a) },
+                    selected = a.active,
+                    leading = if (a.active) "✓" else null,
+                )
+                PillButton("移除", { vm.removeAccount(mode, a) })
+            }
+        }
+        PillButton("添加账号", { vm.addAccount(mode, preferWeb = !isTv) }, leading = "+")
+    }
+}
+
+internal fun localPhoneRemoteUrl(url: String): String? {
+    val uri = Uri.parse(url)
+    if (uri.scheme != "http" || uri.host.isNullOrEmpty() || uri.port !in 1..65535 || uri.path != "/remote") return null
+    return uri.buildUpon().encodedAuthority("127.0.0.1:${uri.port}").build().toString()
+}
+
+@Composable
+private fun PhoneRemoteTouch(url: String, loginLabel: String?, notify: (String) -> Unit) {
+    val local = localPhoneRemoteUrl(url)
+    if (local == null) {
+        Text("助手地址无效，请重新获取地址。", color = TvColors.danger)
+        return
+    }
+    val browser = LocalUriHandler.current
+    val context = LocalContext.current
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        PillButton("在本机浏览器打开", {
+            runCatching { browser.openUri(local) }.onFailure { notify("无法打开浏览器，请复制链接后在本机浏览器粘贴") }
+        }, selected = true)
+        PillButton("复制链接", {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = ClipData.newPlainText("扫码助手（仅本机）", local)
+            if (Build.VERSION.SDK_INT >= 33) {
+                clip.description.extras = PersistableBundle().apply {
+                    putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+            clipboard.setPrimaryClip(clip)
+            notify("已复制链接，仅限本机使用")
+        })
+    }
+    if (loginLabel != null) {
+        Text("打开后切到「导入登录」，选择「$loginLabel」并粘贴 Cookie。", color = TvColors.textDim)
+    }
+    if (phoneCanReach(url)) {
+        Text("也可以用另一台手机扫码", color = TvColors.text)
+        QrCode(url, 180.dp)
+        Text("扫码打不开时，请用系统浏览器打开，确认两台设备连接同一 Wi-Fi，关闭移动数据、VPN 或代理后重试。",
+            style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
+    } else {
+        Text("本机可以直接打开。要让其他手机扫码，请连上 Wi-Fi 后重新获取地址。", color = TvColors.textDim)
+    }
+}
+
+@Composable
+internal fun PhoneRemoteContent(url: String, loginLabel: String?, notify: (String) -> Unit) {
+    when {
+        url.isEmpty() -> Text("内核没有开启局域网助手", color = TvColors.textDim)
+        !LocalIsTv.current -> PhoneRemoteTouch(url, loginLabel, notify)
+        !phoneCanReach(url) -> Text(
+            "电视还没有局域网地址，手机扫码会连不上。请确认电视已连上 Wi-Fi 或网线，再点「重新获取地址」。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = TvColors.danger,
+        )
+        else -> Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+            QrCode(url, 200.dp)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (loginLabel != null) {
+                    Text("$loginLabel 暂不支持直接扫码，可用以下两种方式登录：", style = MaterialTheme.typography.bodyMedium, color = TvColors.text)
+                    listOf(
+                        "手机扫码打开遥控页 → 切到「导入登录」→ 选择「$loginLabel」粘贴 Cookie",
+                        "或在左侧「桌面伴侣」一键同步电脑上已登录的账号",
+                    ).forEach {
+                        Text("· $it", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
+                    }
+                } else {
+                    Text("用手机相机扫码（同一 Wi-Fi），无需装 App：", style = MaterialTheme.typography.bodyMedium, color = TvColors.text)
+                    listOf("输入中文搜索词，电视直接出结果", "粘贴 BV 号、YouTube 链接、抖音分享口令直达播放", "粘贴 TVBox 订阅、网盘、直播源、代理地址", "导入各平台登录").forEach {
+                        Text("· $it", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
+                    }
+                }
+                Text(url, style = MaterialTheme.typography.labelSmall, color = TvColors.textFaint)
+                Text(
+                    "扫码打不开时，请用系统浏览器打开，确认手机和电视在同一局域网，关闭移动数据、VPN 或代理后重试。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TvColors.textDim,
+                )
+            }
+        }
     }
 }
 
@@ -616,40 +817,8 @@ private fun PhoneRemoteModal(vm: AppViewModel) {
     val loginLabel = loginMode?.let { vm.modeInfo(it).label }
     val title = if (loginLabel != null) "登录 $loginLabel" else "手机扫码助手"
     ModalFrame(title, vm::closeModal) {
-        when {
-            vm.remoteWebUrl.isEmpty() -> Text("内核没有开启局域网助手", color = TvColors.textDim)
-            !phoneCanReach(vm.remoteWebUrl) -> Text(
-                "电视还没有局域网地址，手机扫码会连不上。请确认电视已连上 Wi-Fi 或网线，再点「重新获取地址」。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = TvColors.danger,
-            )
-            else -> Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
-                QrCode(vm.remoteWebUrl, 200.dp)
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (loginLabel != null) {
-                        Text("$loginLabel 暂不支持直接扫码，可用以下两种方式登录：", style = MaterialTheme.typography.bodyMedium, color = TvColors.text)
-                        listOf(
-                            "手机扫码打开遥控页 → 切到「导入登录」→ 选择「$loginLabel」粘贴 Cookie",
-                            "或在左侧「桌面伴侣」一键同步电脑上已登录的账号",
-                        ).forEach {
-                            Text("· $it", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
-                        }
-                    } else {
-                        Text("用手机相机扫码（同一 Wi-Fi），无需装 App：", style = MaterialTheme.typography.bodyMedium, color = TvColors.text)
-                        listOf("输入中文搜索词，电视直接出结果", "粘贴 BV 号、YouTube 链接、抖音分享口令直达播放", "粘贴 TVBox 订阅、网盘、直播源、代理地址", "导入各平台登录").forEach {
-                            Text("· $it", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
-                        }
-                    }
-                    Text(vm.remoteWebUrl, style = MaterialTheme.typography.labelSmall, color = TvColors.textFaint)
-                    Text(
-                        "扫码成功后电视会提示「手机已连接扫码助手」。打不开时：手机和电视要连同一个 Wi-Fi（不要用访客网络），手机先关掉代理/VPN。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TvColors.textDim,
-                    )
-                }
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        PhoneRemoteContent(vm.remoteWebUrl, loginLabel) { vm.showToast(it) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (loginMode != null) {
                 PillButton("去桌面伴侣同步", {
                     vm.closeModal()
@@ -668,20 +837,47 @@ private fun PhoneRemoteModal(vm: AppViewModel) {
     }
 }
 
+// The creator and SSO pages usually supply a PNG, while some poll results already contain the URL.
+internal fun douyinLoginUri(code: String): Uri? {
+    val target = if (code.startsWith("data:image/")) {
+        val base64 = decodeDataImageBase64(code) ?: return null
+        runCatching {
+            val bytes = Base64.decode(base64, Base64.DEFAULT)
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            val width = bitmap.width
+            val height = bitmap.height
+            val pixels = IntArray(width * height)
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+            QRCodeReader().decode(BinaryBitmap(HybridBinarizer(RGBLuminanceSource(width, height, pixels)))).text
+        }.getOrNull() ?: return null
+    } else code
+    val uri = Uri.parse(target)
+    return when (uri.scheme?.lowercase()) {
+        "https" -> Uri.parse("snssdk1128://webview?url=" + Uri.encode(target))
+        "snssdk1128", "snssdk2329", "aweme" -> uri
+        else -> null
+    }
+}
+
 @Composable
 private fun LoginModal(vm: AppViewModel) {
     val login = vm.login ?: return
     val isTv = LocalIsTv.current
     val readyQr = (login.start as? Load.Ready)?.value
     val code = readyQr?.let { it.qrUrl.ifEmpty { it.verificationUrl } }.orEmpty()
-    val showFallbacks = login.retry || login.start is Load.Failed || (readyQr != null && code.isEmpty())
+    val showFallbacks = !isTv || login.retry || login.start is Load.Failed || (readyQr != null && code.isEmpty())
     ModalFrame("扫码登录 ${vm.modeInfo(login.mode).label}", vm::closeLogin) {
         when (val s = login.start) {
             Load.Loading -> Text("正在获取二维码…", color = TvColors.textDim)
             is Load.Failed -> Text(s.error.message, color = TvColors.danger)
             is Load.Ready -> {
                 val q = s.value
-                Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                val canOpenDouyin = !isTv && login.mode == Mode.DOUYIN && code.isNotEmpty() && !login.retry
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
                     if (code.isNotEmpty() && !login.retry) {
                         QrCode(code, 220.dp)
                     } else if (!login.retry) {
@@ -692,13 +888,32 @@ private fun LoginModal(vm: AppViewModel) {
                             Text("正在加载二维码…", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
                         }
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.width(300.dp)) {
+                    Column(
+                        modifier = Modifier.width(300.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalAlignment = if (isTv) Alignment.Start else Alignment.CenterHorizontally,
+                    ) {
                         if (q.userCode.isNotEmpty()) {
                             Text("设备码", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim)
                             Text(q.userCode, style = MaterialTheme.typography.displaySmall, color = LocalAccent.current)
                             if (q.verificationUrl.isNotEmpty()) Text(q.verificationUrl, style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
                         }
-                        Text(q.hint.ifEmpty { "打开对应 App 扫一扫" }, style = MaterialTheme.typography.bodyMedium, color = TvColors.text)
+                        if (canOpenDouyin) {
+                            val context = LocalContext.current
+                            val scope = rememberCoroutineScope()
+                            PillButton("打开抖音 App 确认登录", {
+                                scope.launch {
+                                    val uri = withContext(Dispatchers.Default) { douyinLoginUri(code) }
+                                    if (uri == null) {
+                                        vm.showToast("无法识别二维码，请使用网页登录或另一台设备扫码", ToastLevel.WARN)
+                                    } else {
+                                        openDouyinApp(context, uri) { vm.showToast(DOUYIN_APP_UNAVAILABLE, ToastLevel.WARN) }
+                                    }
+                                }
+                            }, selected = true)
+                        }
+                        val hint = if (canOpenDouyin) "也可用另一台设备打开抖音扫码" else q.hint.ifEmpty { "打开对应 App 扫一扫" }
+                        Text(hint, style = MaterialTheme.typography.bodyMedium, color = TvColors.text)
                         Text(
                             login.message.ifEmpty { if (code.isEmpty()) "正在获取二维码…" else "等待扫码…" },
                             style = MaterialTheme.typography.bodySmall,
@@ -709,9 +924,9 @@ private fun LoginModal(vm: AppViewModel) {
             }
         }
         if (showFallbacks) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (login.retry || login.start is Load.Failed) {
-                    PillButton("刷新二维码", { vm.startLogin(login.mode, preferWeb = !isTv) }, selected = true)
+                    PillButton("刷新二维码", { vm.startLogin(login.mode) }, selected = true)
                 }
                 if (WebLoginSite.forMode(login.mode) != null) {
                     PillButton("网页登录", { vm.startLogin(login.mode, preferWeb = true) })
@@ -731,9 +946,16 @@ private fun LoginModal(vm: AppViewModel) {
 }
 
 @Composable
-private fun ToastHost(toast: ToastUi?, modifier: Modifier) {
-    AnimatedVisibility(toast != null, modifier.padding(bottom = if (LocalIsTv.current) 48.dp else 16.dp), enter = fadeIn(), exit = fadeOut()) {
+private fun ToastHost(toast: ToastUi?, modifier: Modifier, bottomExtra: Dp = 0.dp) {
+    val isTv = LocalIsTv.current
+    AnimatedVisibility(
+        toast != null,
+        modifier.padding(bottom = (if (isTv) 48.dp else 16.dp) + bottomExtra),
+        enter = fadeIn(),
+        exit = fadeOut(),
+    ) {
         val t = toast ?: return@AnimatedVisibility
+        if (!isTv) return@AnimatedVisibility PhoneFrostedToast(t.message, t.level, Modifier.padding(horizontal = 24.dp))
         Text(
             t.message,
             style = MaterialTheme.typography.bodyMedium,
@@ -761,6 +983,14 @@ fun ErrorPane(vm: AppViewModel, error: dev.margbug.mydouyin.tv.core.ErrorDetail,
         )
         return
     }
+    if (error.code == NEED_LOCAL_T3) {
+        StatusMessage(
+            error.message + "\n" + LOCAL_T3_OFFER, Modifier.fillMaxWidth().height(240.dp),
+            "本机解析 T3", { vm.enableLocalT3(retry) }, autoFocus,
+            secondLabel = "连接桌面伴侣", onSecond = { vm.showPage(Page.COMPANION) },
+        )
+        return
+    }
     val isTv = LocalIsTv.current
     val webLogin = !isTv && WebLoginSite.forMode(vm.mode) != null
     val loginLabel = when {
@@ -770,7 +1000,9 @@ fun ErrorPane(vm: AppViewModel, error: dev.margbug.mydouyin.tv.core.ErrorDetail,
     }
     val (label, action) = when (error.action) {
         dev.margbug.mydouyin.tv.core.ErrorAction.LOGIN -> loginLabel to { vm.startLogin(vm.mode, preferWeb = !isTv) }
-        dev.margbug.mydouyin.tv.core.ErrorAction.PROXY -> "用手机填写代理" to { vm.openPhoneRemote() }
+        dev.margbug.mydouyin.tv.core.ErrorAction.PROXY ->
+            if (isTv) "用手机填写代理" to { vm.openPhoneRemote() }
+            else "去设置填写代理" to { vm.showPage(Page.SETTINGS) }
         dev.margbug.mydouyin.tv.core.ErrorAction.COMPANION -> "连接桌面伴侣" to { vm.showPage(Page.COMPANION) }
         else -> "重试" to retry
     }

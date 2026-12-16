@@ -394,9 +394,35 @@ const (
 	dockEdgeW    = float32(10)
 )
 
-// dockAway reports whether 播放时隐藏侧栏 has the dock out of the way: a
-// video plays, and the page takes the room the dock had (#331).
-func (a *app) dockAway() bool { return a.dockAwayWhilePlaying && a.showsPlayer() }
+type dockAwayMode string
+
+const (
+	dockAwayOff     = ""
+	dockAwayPlaying = "playing"
+	dockAwayAlways  = "always"
+)
+
+func normalizeDockAwayMode(mode string, legacyBool bool) string {
+	switch mode {
+	case dockAwayAlways, dockAwayPlaying:
+		return mode
+	case "":
+		if legacyBool {
+			return dockAwayPlaying
+		}
+	}
+	return dockAwayOff
+}
+
+func (a *app) dockAway() bool {
+	if a.mode == modeLive || a.split.on && !a.split.detached && a.split.zoomed {
+		return false
+	}
+	if a.mode == modeFanqie && (a.fqBeside() || a.fq != nil && a.fq.top() != nil && a.fq.top().kind == fqPageReader) {
+		return false
+	}
+	return a.dockAwayMode == dockAwayAlways || a.dockAwayMode == dockAwayPlaying && a.showsPlayer()
+}
 
 // pageLeft is where a page's content starts: right of the dock at rest, or
 // near the window's edge while the dock is away.
@@ -982,13 +1008,16 @@ func (a *app) topRight(c *ui.Context) {
 		}
 		if a.isShortVideo() {
 			if !a.isTikTok() {
-				if iconButton(c.Key("dm"), iconChat, 16, onOff(a.dms != nil, pal.strong, pal.muted), onOff(a.dms != nil, "收起私信", "私信")).Clicked() {
-					if a.dms != nil {
-						a.dms = nil
-					} else {
-						a.openDMs()
+				ui.Box(c.Key("dm-wrap")).Children(func() {
+					if iconButton(c.Key("dm"), iconChat, 16, onOff(a.dms != nil, pal.strong, pal.muted), onOff(a.dms != nil, "收起私信", "私信")).Clicked() {
+						if a.dms != nil {
+							a.dms = nil
+						} else {
+							a.openDMs()
+						}
 					}
-				}
+					countBadge(c, a.dmUnread())
+				})
 				ui.Box(c.Key("bell-wrap")).Children(func() {
 					if iconButton(c.Key("bell"), iconBell, 16, onOff(a.notes != nil, pal.strong, pal.muted), onOff(a.notes != nil, "收起通知", "通知")).Clicked() {
 						if a.notes != nil {
@@ -997,14 +1026,7 @@ func (a *app) topRight(c *ui.Context) {
 							a.openNotes()
 						}
 					}
-					if a.unread > 0 {
-						ui.Box(c).Absolute().Top(3).Right(2).MinWidth(15).Height(15).PaddingX(4).Radius(8).
-							Background(pal.accent).Center().
-							HitTest(func(float32, float32, ui.Rect) bool { return false }). // the bell under it takes the click
-							Children(func() {
-								ui.Text(c, tl(fmt.Sprint(min(a.unread, 99)))).FontSize(9.5).FontWeight(700).TextColor(white)
-							})
-					}
+					countBadge(c, a.unread)
 				})
 			}
 			switch {
@@ -1273,7 +1295,7 @@ func (a *app) dockFrame(c *ui.Context, key string, winH float32, rows, divs int)
 		Padding(8, 7).Gap(5).Radius(22).Clip().AlignItems(ui.Stretch).
 		Background(pal.dockTint).Border(1, pal.dockBorder).
 		InsetShadow(0, 1, 0, 0, pal.dockInset).Shadow(0, 16, 38, -8, pal.dockShadow).ZIndex(35)
-	if a.pageDockAtEdge() {
+	if a.dockFrameRect.atEdge {
 		// Away, it waits past the window's left edge: the pointer at that edge
 		// brings it out over the page, until it leaves the dock.
 		edge := ui.Box(c.Key(key + "-edge")).Absolute().Left(0).Top(topBarHeight).Bottom(0).ZIndex(34)
@@ -1342,7 +1364,7 @@ func dockRow(c *ui.Context, key string, icon *ui.SVG, label string, on bool, act
 	if look.stacked {
 		b.Column().Height(dockStackedH).Gap(3).Justify(ui.Center)
 	} else {
-		b.Row().Height(dockRowH).PaddingX(11).Gap(10).Justify(ui.Start)
+		b.Row().Height(dockRowH).Padding(0, 6, 0, 11).Gap(10).Justify(ui.Start)
 	}
 	bg, color := ui.Transparent, pal.muted
 	switch {
@@ -1459,7 +1481,8 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 			}
 			if a.query != "" {
 				if iconButton(c.Key("orbit-clear"), iconClose, 13, pal.muted, "清空搜索").Clicked() {
-					a.query = ""
+					a.cancelSuggestions()
+					a.query, a.sugFor, a.sugs = "", "", nil
 				}
 				return
 			}
@@ -1536,7 +1559,8 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 	// The hub's rows (every source, the recent searches) are for a box being
 	// typed in, as in every mode's dropdown; with neither them nor words,
 	// nothing shows under the tabs.
-	showHub := focused && a.hub != nil && (q != "" || len(a.hub.Searches(1)) > 0)
+	history := a.searchHistory(a.shortVideoSource())
+	showHub := focused && a.hub != nil && (q != "" || len(history.Searches(1)) > 0)
 	if len(words) == 0 && !showHub {
 		return
 	}
@@ -1545,7 +1569,7 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 		Background(pal.popover).Border(1, pal.popoverBd).Label(tl("搜索建议")).
 		Shadow(0, 20, 48, -8, pal.searchShadow).Children(func() {
 		if showHub && q == "" {
-			a.hubRecentRows(c, func(w string) {
+			a.hubRecentRows(c, history, func(w string) {
 				a.query = w
 				a.orbit.hotOpen = false
 				a.search(w)
@@ -1564,7 +1588,7 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 			})
 		}
 		for i, word := range words {
-			row := ui.Row(c.Key("pop:" + word)).Height(32).PaddingX(10).Gap(10).Radius(8).
+			row := ui.Row(c.Key(fmt.Sprintf("pop:%d:%s", i, word))).Height(32).PaddingX(10).Gap(10).Radius(8).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(word))
 			row.HandleInput(func(ev ui.InputEvent) bool {
 				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {

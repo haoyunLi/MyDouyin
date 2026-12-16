@@ -55,10 +55,11 @@ type splitAudio struct {
 	// pacedDiag records whether we already logged an adaptive-pace slowdown
 	// for the current slow stretch, to keep diag logs concise.
 	pacedDiag bool
-	// playAt is when p last began to play, from a pause or a seek; stalled,
-	// that its sound then stood splitMute while the picture played (#259).
-	playAt  time.Time
-	stalled bool
+	// playAt starts a stretch of playback. A user pause ends it.
+	// stalled tells the sound stood for splitMute during playback (#259).
+	playAt       time.Time
+	stalled      bool
+	waitingAudio bool
 	// resumed watches the sound come back after a long pause (#347).
 	resumed resumeWatch
 
@@ -73,19 +74,11 @@ type splitAudio struct {
 	endOff      func()
 
 	// Asynchronous native fallback state, guarded by Live.mu (#393).
+	restoreErr error
 	restoring  bool            // background openVideoURL(native) is in flight
 	restoredVP *ui.VideoPlayer // ready native player awaiting UI-thread swap in Sync
 	restorePos time.Duration   // position captured before tearing down split playback
 }
-
-const (
-	// splitMute is how long the sound may stand while the picture plays
-	// before the stream's own sound takes over (restoreNative). A segment
-	// audio.ts waits on can take 20–45 s, through the upstream's timeouts,
-	// and by then the picture is past what the sound can catch up with: it
-	// opens again, and waits again (#259).
-	splitMute = 8 * time.Second
-)
 
 func (s *splitAudio) state() splitState {
 	if s.mp4 != nil {
@@ -144,9 +137,6 @@ func (s *splitAudio) enterParkedLocked(l *Live, now time.Time) {
 	s.wakeUntil = time.Time{}
 	s.attachEnd(l)
 	s.setSpeed(l.speed)
-	if s.split != nil {
-		s.split.setPlayhead(s.p.Position())
-	}
 	if !s.p.Playing() && !s.parkedEnded {
 		atEnd := (s.mp4 != nil && s.mp4.ended.Load()) || (s.p.Duration() > 0 && s.p.Position() >= s.p.Duration()-splitResync)
 		switch {
@@ -158,6 +148,10 @@ func (s *splitAudio) enterParkedLocked(l *Live, now time.Time) {
 		default:
 			s.p.Play()
 		}
+	}
+	s.checkSound(now, s.parkedEnded)
+	if s.split != nil {
+		s.split.setPlayhead(s.lastA)
 	}
 }
 
@@ -201,7 +195,7 @@ func (s *splitAudio) syncLocked(l *Live, v time.Duration) {
 func (s *splitAudio) syncVideoLocked(l *Live, v, vDur time.Duration, vEnded, vBuffering bool, now time.Time) {
 	if s.p == nil {
 		s.dec = &splitDecoder{split: s.split, base: s.base}
-		s.p = audio.NewPlayer(s.dec)
+		s.p = newAudioPlayer(s.dec)
 		s.p.SetPreservesPitch(true)
 		s.p.SetVolume(l.splitVolumeLocked())
 		s.speed = 0
@@ -228,12 +222,13 @@ func (s *splitAudio) syncVideoLocked(l *Live, v, vDur time.Duration, vEnded, vBu
 		}
 	}
 	if l.paused || l.seeking || l.hasPending {
+		s.waitingAudio = false
 		s.tailSince = time.Time{}
 		if l.seeking || l.hasPending {
 			s.onSeek()
 			s.pacedDiag = false
 		} else {
-			s.onPause()
+			s.resetPace()
 		}
 		if s.p.Playing() {
 			s.p.Pause()
@@ -243,6 +238,9 @@ func (s *splitAudio) syncVideoLocked(l *Live, v, vDur time.Duration, vEnded, vBu
 	}
 	nearVideoEnd := l.vod && !l.loop && !vBuffering &&
 		(vEnded || (vDur > splitEndMargin && v >= vDur-splitEndMargin))
+	if s.waitForSound(v, now, nearVideoEnd, l.speed) {
+		return
+	}
 	if vEnded && l.vod && !l.loop {
 		if v != s.lastV {
 			s.lastV, s.lastVAt = v, now
@@ -281,7 +279,7 @@ func (s *splitAudio) syncVideoLocked(l *Live, v, vDur time.Duration, vEnded, vBu
 			}
 			return
 		}
-		s.onStall()
+		s.resetPace()
 		if s.p.Playing() {
 			s.p.Pause()
 		}
@@ -289,6 +287,11 @@ func (s *splitAudio) syncVideoLocked(l *Live, v, vDur time.Duration, vEnded, vBu
 		return
 	}
 	if !s.p.Playing() {
+		// MF reports the seek target while still fetching it. Starting sound
+		// there would play a burst of dialogue over a frozen picture (#475).
+		if s.needResync && !l.seekSince.IsZero() && v == l.seekTarget && !vEnded {
+			return
+		}
 		if s.audioEnded && l.vod && !l.loop {
 			return
 		}
@@ -306,26 +309,14 @@ func (s *splitAudio) syncVideoLocked(l *Live, v, vDur time.Duration, vEnded, vBu
 		s.setSpeed(dec.speed)
 		s.p.Play()
 		s.playAt = now
-		s.resumed.resume(now, v, s.p.Position(), sought)
+		s.resumed.resume(now, v, s.p.Position(), l.speed, sought)
 		return
 	}
-	if s.playAt.IsZero() {
-		s.playAt = now
-	}
-	if line := s.resumed.report(now, v, s.p.Position()); line != "" {
+	if line := s.resumed.report(now, v, s.lastA); line != "" {
 		log.Print(line)
 	}
-	if a := s.p.Position(); a != s.lastA {
-		s.lastA, s.lastAAt = a, now
-	}
-	stood := min(now.Sub(s.lastAAt), now.Sub(s.playAt), now.Sub(s.seekAt))
-	if end := s.p.Duration(); stood > splitMute && (end == 0 || s.lastA < end-time.Second) && !s.stalled {
-		s.stalled = true // failed: the next Sync restores the stream's own sound
-		log.Printf("split: the sound stood %v while the picture played, at %v: Media Foundation plays the stream's own", splitMute, v.Round(time.Second))
-		return
-	}
 	sounds := now.Sub(s.lastAAt) < 100*time.Millisecond
-	dec := s.decide(v, s.p.Position(), l.speed, true, sounds, nearVideoEnd)
+	dec := s.decide(v, s.lastA, l.speed, true, sounds, nearVideoEnd)
 	switch dec.action {
 	case splitActionPause:
 		VideoDiagf("split sound hold at %v waiting for video %v", s.p.Position(), v)
@@ -337,6 +328,50 @@ func (s *splitAudio) syncVideoLocked(l *Live, v, vDur time.Duration, vEnded, vBu
 	default:
 		s.setSpeed(dec.speed)
 	}
+}
+
+// checkSound also runs while the picture is parked and audio drives the clock.
+func (s *splitAudio) checkSound(now time.Time, nearEnd bool) (stood time.Duration, active bool) {
+	if a := s.p.Position(); a != s.lastA {
+		s.lastA, s.lastAAt = a, now
+	}
+	end := s.p.Duration()
+	if s.native == "" || nearEnd || !s.p.Playing() || end > 0 && s.lastA >= end-time.Second {
+		return 0, false
+	}
+	if s.playAt.IsZero() {
+		s.playAt = now
+	}
+	stood = min(now.Sub(s.lastAAt), now.Sub(s.playAt), now.Sub(s.seekAt))
+	if stood > splitMute {
+		s.stalled = true
+		log.Printf("split: the sound stood %v at %v: Media Foundation plays the stream's own", splitMute, s.lastA.Round(time.Second))
+	}
+	return stood, true
+}
+
+// When both clocks stop together, keep reading sound. Pausing it for the
+// still picture would seek it forward on each video burst, moving Position
+// and restarting the timeout even when no samples arrived (#522, #849).
+func (s *splitAudio) waitForSound(v time.Duration, now time.Time, nearEnd bool, speed float64) bool {
+	stood, active := s.checkSound(now, nearEnd)
+	if s.stalled {
+		return true
+	}
+	gap := v - s.lastA
+	// Once sound moves again, let it catch up before resuming the picture.
+	if s.waitingAudio && active && gap > splitLeadResume {
+		return true
+	}
+	wait := active && stood > splitStall && gap >= -splitLeadResume
+	if wait && !s.waitingAudio {
+		s.resetPace()
+		s.setSpeed(speed)
+	} else if !wait && s.waitingAudio {
+		s.lastV, s.lastVAt = v, now
+	}
+	s.waitingAudio = wait
+	return wait
 }
 
 func (s *splitAudio) seek(v time.Duration, now time.Time) {
@@ -365,7 +400,7 @@ func (s *splitAudio) close() {
 		s.p.Close()
 	}
 	if s.restoredVP != nil {
-		s.restoredVP.Close()
+		closeWindowsPlayer(s.restoredVP)
 		s.restoredVP = nil
 	}
 }
@@ -387,8 +422,7 @@ func (l *Live) playsAs() string {
 	return fmt.Sprintf("%s, the sound at %v", kind, s.p.Position().Round(time.Millisecond))
 }
 
-// failed tells the split sound stopped short of its end, or stood while
-// the picture played.
+// failed tells the split sound stopped early or stalled during playback.
 func (s *splitAudio) failed() bool {
 	if s.stalled {
 		return true
@@ -417,12 +451,12 @@ func openDASHSplit(original, base string, release func(), opts StreamOptions, p 
 		}
 		dec.Close()
 		if vp != nil {
-			vp.Close()
+			closeWindowsPlayer(vp)
 		}
 		return nil
 	}
 	l := newLive(vp, release, true, opts)
-	l.split = &splitAudio{split: p, dec: dec, p: audio.NewPlayer(dec), native: original}
+	l.split = &splitAudio{split: p, dec: dec, p: newAudioPlayer(dec), native: original}
 	l.split.p.SetPreservesPitch(true)
 	l.split.attachEnd(l)
 	video.OnUnseen(vp, func() { l.onVideoUnseen(vp) })
@@ -448,7 +482,7 @@ func (l *Live) restoreNative(old *ui.VideoPlayer, oldErr error) bool {
 		s.restoring = false
 		return l.installRestoredNativeLocked(old, s, vp, oldPos)
 	}
-	if s.restoring {
+	if s.restoring || s.restoreErr != nil {
 		l.mu.Unlock()
 		return true
 	}
@@ -487,7 +521,7 @@ func (l *Live) restoreNative(old *ui.VideoPlayer, oldErr error) bool {
 	l.mu.Unlock()
 
 	VideoDiagf("split sound failed, restoring native playback")
-	go l.openRestoredNative(s, native, route)
+	playback.jobs.Go(func() { l.openRestoredNative(s, native, route) })
 	return true
 }
 
@@ -519,7 +553,7 @@ func (l *Live) openRestoredNative(s *splitAudio, native string, route *proxyRout
 		VideoDiagf("native playback: %v", err)
 		l.mu.Lock()
 		if !l.closed && l.split == s {
-			s.native = "" // once: the player's error goes on to its owner
+			s.restoreErr = err
 			s.restoring = false
 		}
 		l.mu.Unlock()
@@ -528,7 +562,7 @@ func (l *Live) openRestoredNative(s *splitAudio, native string, route *proxyRout
 	l.mu.Lock()
 	if l.closed || l.split != s {
 		l.mu.Unlock()
-		vp.Close()
+		closeWindowsPlayer(vp)
 		return
 	}
 	s.restoredVP = vp
@@ -545,10 +579,11 @@ func (l *Live) installRestoredNativeLocked(old *ui.VideoPlayer, s *splitAudio, v
 	l.hasPending = l.pendingSeek > 0
 	l.seeking = l.hasPending
 	l.vp, l.split = vp, nil
+	l.restored = true
 	l.vpReady = false
 	l.ratePending = !l.paused && l.speed != 1
 	l.afterPins = append(l.afterPins, func() {
-		old.Close()
+		closeWindowsPlayer(old)
 		s.close()
 	})
 	loop, muted, paused, speed := l.loop, l.muted, l.paused, l.speed

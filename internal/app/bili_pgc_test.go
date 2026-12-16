@@ -78,6 +78,30 @@ func newPGCResumeApp(t *testing.T, svc *stubBiliService) (*app, *ui.Tester, *bil
 	return a, tt, opened
 }
 
+func TestBiliPGCDrawer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		page bili.CommentPage
+		want int
+	}{
+		{"comments", bili.CommentPage{Total: 1, Items: []bili.Comment{{RPID: 1, Content: "首条评论"}}}, biliDrawerTabComments},
+		{"empty", bili.CommentPage{}, biliDrawerTabParts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, tt, _ := newPGCResumeApp(t, &stubBiliService{
+				commentsFn: func(context.Context, int64, string, int) (bili.CommentPage, error) { return tc.page, nil },
+			})
+			a.biliOpenPGC(47836, 0, "测试番剧", "")
+			bp := a.bili.player
+			waitUntil(t, a, tt, "episode comments", func() bool { return bp.comments.loaded })
+			tt.Frame()
+			if bp.drawerTab != tc.want {
+				t.Fatalf("selected tab %d, want %d", bp.drawerTab, tc.want)
+			}
+		})
+	}
+}
+
 // Opened from a card, a season waits for B站's word, picks up where it was
 // left, says so once the picture shows, and 从头播放 takes the episode back
 // to its start (#302).
@@ -147,6 +171,28 @@ func TestBiliPGCOpensWhereLeft(t *testing.T) {
 	}
 	if it, ok := a.hub.Get(hub.Bili, "ss47836"); !ok || it.Ref != 1003 || it.Episode != 3 || it.Progress != 30*time.Second {
 		t.Fatalf("local record = %+v, %v", it, ok)
+	}
+}
+
+func TestBiliDynamicOpensUpdatedEpisode(t *testing.T) {
+	svc := &stubBiliService{loggedIn: true, dynamicFn: func(context.Context, bili.DynamicQuery) (bili.DynamicPage, error) {
+		ep := bili.Video{EPID: 1002, Title: "测试番剧 第2话", TName: "番剧"}
+		return bili.DynamicPage{Items: []bili.Video{ep, ep}}, nil
+	}}
+	a, tt, _ := newPGCResumeApp(t, svc)
+	a.biliSelectRoot(biliRootDynamic)
+	waitUntil(t, a, tt, "episode visible", func() bool { return tt.HasText("测试番剧 第2话") })
+	if len(a.bili.dynamic.items) != 1 {
+		t.Fatal("duplicate episode in feed")
+	}
+	if err := tt.Click("测试番剧 第2话"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "episode playing", func() bool {
+		return a.bili.player != nil && a.bili.player.pl.vp != nil
+	})
+	if ep, ok := a.bili.player.currentPGCEpisode(); !ok || ep.EPID != 1002 {
+		t.Fatalf("opened episode %d, want 1002", ep.EPID)
 	}
 }
 

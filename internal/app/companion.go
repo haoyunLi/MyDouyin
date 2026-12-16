@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/companion"
@@ -271,7 +270,7 @@ func readDesktopFanqieSession() (string, error) {
 	if testing.Testing() {
 		return "", fq.ErrSecretNotFound
 	}
-	return newFQKeychainSecretStore(mygo.Secrets).Get(fq.AuthSecretKey)
+	return fqSystemSecrets.Get(fq.AuthSecretKey)
 }
 
 func companionExport(ctx context.Context, parts []string) (companion.Export, error) {
@@ -324,6 +323,9 @@ func companionExportWithPlugins(_ context.Context, parts []string, extraPluginID
 					}
 				}
 			}
+			if raw := douyinLoginsExport(root); raw != nil {
+				out.Files = append(out.Files, companion.File{Path: "Douyin/" + dy.LoginsFile, Data: raw})
+			}
 			if raw, err := tiktok.ExportPersistedCookiesJSON(); err == nil && len(raw) > 0 {
 				out.Files = append(out.Files, companion.File{Path: companionTikTokCookiesPath, Data: raw})
 			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -347,7 +349,10 @@ func (a *app) companionYT(ctx context.Context, req companion.YTPrepareRequest) (
 	}
 	switch {
 	case req.ServerABRURL != "":
-		u, tok, err := a.ytWeb.PrepareSABR(ctx, svc, &yt.WatchSession{VideoID: req.VideoID, ServerABRURL: req.ServerABRURL, PlayerJSURL: req.PlayerJSURL})
+		u, tok, err := a.ytWeb.PrepareSABR(ctx, svc, &yt.WatchSession{
+			VideoID: req.VideoID, ServerABRURL: req.ServerABRURL, PlayerJSURL: req.PlayerJSURL,
+			BgChallenge: (*yt.BotGuardChallenge)(req.BgChallenge), YTCfgRaw: req.YTCfgRaw,
+		})
 		return companion.YTPrepareResult{SolvedURL: u, PoToken: tok}, err
 	case req.OrigN != "":
 		n, err := a.ytWeb.SolveN(ctx, svc, req.PlayerJSURL, req.OrigN)
@@ -388,7 +393,8 @@ func (a *app) companionWebEval(ctx context.Context, req companion.WebEvalRequest
 			return out, err
 		}
 		for _, k := range cs {
-			out.Cookies = append(out.Cookies, companion.WebCookie{Name: k.Name, Value: k.Value, Domain: k.Domain, Path: k.Path})
+			out.Cookies = append(out.Cookies, companion.WebCookie{Name: k.Name, Value: k.Value, Domain: k.Domain, Path: k.Path,
+				Expires: k.Expires, Secure: k.Secure, HTTPOnly: k.HTTPOnly})
 		}
 		out.Value = []byte("null")
 	default:

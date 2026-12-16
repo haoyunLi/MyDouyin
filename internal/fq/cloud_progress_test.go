@@ -18,6 +18,74 @@ import (
 	"time"
 )
 
+func TestShelfMobileProgressSurvivesStaleHistory(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/reading/bookapi/bookshelf/info/v:version/":
+			io.WriteString(w, `{"code":0,"data":{"book_shelf_info":[{"book_id":"7100000584","book_type":0,"add_shelf_time":1796600000,"last_operate_time":1796609000}]}}`)
+		case "/api/bookshelf/multidetail":
+			io.WriteString(w, `{"code":0,"data":{"detail_list":[{"book_id":"7100000584","book_name":"跨端阅读"}]}}`)
+		case "/reading/bookapi/read_history/list/v:version/":
+			io.WriteString(w, `{"code":0,"data":{"data_list":[{"book_id":"7100000584","item_id":"3352","read_timestamp_ms":1796601000000}]}}`)
+		case "/api/reader/book/progress":
+			requests.Add(1)
+			io.WriteString(w, `{"code":0,"message":"success","data":[
+				{"book_id":"7100000422","item_id":"9000","read_timestamp":"1797008470","read_progress":10000},
+				{"book_id":"7100000584","item_id":"3439","read_timestamp":"1797008469","read_progress":7777,"index":"0","genre_type":"0"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	svc := newTestCloudService(t, srv, time.Now)
+	if _, err := svc.SetAuthCookieString("sessionid=test"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := svc.SyncCloudShelf(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		it, _ := svc.GetShelfItem(BuiltinSourceID, "7100000584")
+		if it.CloudProgress == nil || it.CloudProgress.ItemID != "3439" || it.CloudProgress.ProgressRate != 0.7777 || it.CloudProgress.UpdatedAt.Unix() != 1797008469 || it.LastItemID != "3439" || requests.Load() != 1 {
+			t.Fatalf("progress=%+v last=%s requests=%d", it.CloudProgress, it.LastItemID, requests.Load())
+		}
+	}
+}
+
+func TestBookProgressUnitsAndIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, data string
+		rate       float64
+		missing    bool
+	}{
+		{"start", `[{"book_id":7100000584,"item_id":3439,"read_timestamp":1797008469,"read_progress":0}]`, 0, false},
+		{"early", `[{"book_id_str":"7100000584","item_id":3439,"read_timestamp":1797008469,"read_progress":50}]`, .005, false},
+		{"finished", `[{"series_id":"7100000584","item_id":3439,"read_timestamp":1797008469,"read_progress":10000}]`, 1, false},
+		{"object", `{"item_id":"3439","read_timestamp":"1797008469","read_progress":5000}`, .5, false},
+		{"legacy percent", `{"item_id":"3439","read_timestamp":"1797008469","progress_rate":50}`, .5, false},
+		{"other book", `[{"book_id":"7100000422","item_id":3439,"read_timestamp":1797008469}]`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, `{"code":0,"data":`+tc.data+`}`)
+			}))
+			defer srv.Close()
+			svc := newTestCloudService(t, srv, time.Now)
+			cp, err := svc.web.fetchBookProgress(t.Context(), "7100000584", "sessionid=test")
+			if tc.missing {
+				if err == nil {
+					t.Fatalf("accepted unrelated book: %+v", cp)
+				}
+				return
+			}
+			if err != nil || cp.BookID != "7100000584" || cp.ItemID != "3439" || cp.UpdatedAt.Unix() != 1797008469 || cp.ProgressRate != tc.rate {
+				t.Fatalf("got %+v, %v, want rate %v", cp, err, tc.rate)
+			}
+		})
+	}
+}
+
 func TestSyncCloudShelfMergesCloudProgressAndIsolatesCustomSources(t *testing.T) {
 	base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	cloudUnreadTS := base.Add(-10 * time.Minute)

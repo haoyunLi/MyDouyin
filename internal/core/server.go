@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"douyin/internal/dy"
 	"douyin/internal/hub"
 	"douyin/internal/netproxy"
 )
@@ -49,6 +50,7 @@ func (c *Core) routes() http.Handler {
 	}
 	mode := func(pattern string, fn endpoint) { h(pattern, c.usingModes(fn)) }
 	h("GET /api/v1/health", c.health)
+	h("POST /api/v1/diagnostics/snapshot", c.putDiagnosticsSnapshot)
 	h("GET /api/v1/update", c.checkUpdate)
 	h("GET /api/v1/update/download", c.downloadStatus)
 	h("POST /api/v1/update/download", c.startDownload)
@@ -58,6 +60,8 @@ func (c *Core) routes() http.Handler {
 	mode("POST /api/v1/modes/{mode}/ai_search", c.modeAISearch)
 	mode("GET /api/v1/plugins", c.listPlugins)
 	h("POST /api/v1/plugins", c.installPlugin)
+	h("GET /api/v1/plugins/market", c.listPluginMarket)
+	h("POST /api/v1/plugins/market/{id}/install", c.installMarketPlugin)
 	h("DELETE /api/v1/plugins/{id}", c.removePlugin)
 	mode("POST /api/v1/plugins/{id}/verify", c.verifyPlugin)
 	mux.HandleFunc("GET /api/v1/image", c.image)
@@ -65,6 +69,9 @@ func (c *Core) routes() http.Handler {
 	mode("GET /api/v1/modes/{mode}/feed", c.feed)
 	mode("GET /api/v1/modes/{mode}/detail", c.detail)
 	mode("GET /api/v1/modes/{mode}/comments", c.comments)
+	mode("POST /api/v1/modes/{mode}/comments", c.postComment)
+	mode("POST /api/v1/modes/{mode}/comments/like", c.likeComment)
+	mode("GET /api/v1/modes/{mode}/emotes", c.emotes)
 	h("GET /api/v1/search", c.search)
 	mode("GET /api/v1/search/suggest", c.suggest)
 	h("DELETE /api/v1/search/recent", c.forgetSearch)
@@ -75,6 +82,13 @@ func (c *Core) routes() http.Handler {
 	mode("GET /api/v1/danmaku", c.danmaku)
 	mux.HandleFunc("GET /api/v1/subtitle", c.subtitle)
 	mux.HandleFunc("GET /api/v1/danmaku/ws", c.liveDanmaku)
+	h("GET /api/v1/downloads", c.listDownloads)
+	h("POST /api/v1/downloads", c.addDownload)
+	h("POST /api/v1/downloads/{jobId}/cancel", c.cancelDownloadJob)
+	h("POST /api/v1/downloads/{jobId}/retry", c.retryDownload)
+	h("DELETE /api/v1/downloads/{jobId}", c.deleteDownload)
+	mux.HandleFunc("GET /api/v1/downloads/{jobId}/file", c.downloadFile)
+	mux.HandleFunc("GET /api/v1/downloads/{jobId}/hls/{path...}", c.downloadHLS)
 	mode("GET /api/v1/hub/history", c.history)
 	mode("DELETE /api/v1/hub/history", c.deleteHistory)
 	mode("GET /api/v1/tvbox/sources", c.tvSources)
@@ -85,13 +99,22 @@ func (c *Core) routes() http.Handler {
 	mode("GET /api/v1/tvbox/live/groups", c.tvLiveGroups)
 	mode("GET /api/v1/fanqie/chapter", c.fqChapter)
 	mode("POST /api/v1/fanqie/progress", c.fqProgress)
+	mode("GET /api/v1/fanqie/audio/tones", c.fqAudioTones)
+	mode("GET /api/v1/fanqie/audio/play", c.fqAudioPlay)
+	mode("POST /api/v1/fanqie/audio/stream", c.fqAudioStream)
 	mode("DELETE /api/v1/hongguo/reservations", c.hgDeleteReservation)
 	mode("POST /api/v1/hongguo/sync", c.hgSync)
+	mode("GET /api/v1/douyin/dms", c.dyDMInbox)
+	mode("GET /api/v1/douyin/dms/{id}", c.dyDMThread)
 	mode("GET /api/v1/auth/status", c.authStatus)
 	mode("POST /api/v1/auth/{mode}/qr/start", c.qrStart)
 	mode("GET /api/v1/auth/{mode}/qr/poll", c.qrPoll)
 	mode("POST /api/v1/auth/{mode}/import", c.authImport)
 	mode("POST /api/v1/auth/{mode}/logout", c.logout)
+	mode("POST /api/v1/auth/{mode}/verified", c.verified)
+	mode("GET /api/v1/auth/{mode}/accounts", c.accounts)
+	mode("POST /api/v1/auth/{mode}/accounts/{id}/switch", c.switchAccount)
+	mode("DELETE /api/v1/auth/{mode}/accounts/{id}", c.removeAccount)
 	h("GET /api/v1/settings", c.getSettings)
 	mode("PUT /api/v1/settings", c.putSettings)
 	h("POST /api/v1/native/proxy", c.nativeProxy)
@@ -102,6 +125,11 @@ func (c *Core) routes() http.Handler {
 	h("POST /api/v1/companion/sync", c.compSync)
 	h("POST /api/v1/companion/activate", c.compActivate)
 	h("DELETE /api/v1/companion/saved/{id}", c.compRemoveSaved)
+	h("GET /api/v1/webdav", c.getWebDAV)
+	h("PUT /api/v1/webdav", c.putWebDAV)
+	h("POST /api/v1/webdav/test", c.webdavTest)
+	h("POST /api/v1/webdav/upload", c.webdavUpload)
+	h("POST /api/v1/webdav/restore", c.webdavRestore)
 	mux.HandleFunc("GET /api/v1/events", c.ws(c.env.events.serve))
 	mux.HandleFunc("GET /api/v1/native/bridge", c.ws(c.env.bridge.serve))
 	return c.auth(mux)
@@ -201,13 +229,17 @@ func (c *Core) listModes(r *http.Request) (any, error) {
 }
 
 func (c *Core) channels(r *http.Request) (any, error) {
-	_, a, err := c.pathMode(r)
+	m, a, err := c.pathMode(r)
 	if err != nil {
 		return nil, err
 	}
 	chs, err := a.Channels(r.Context())
 	if err != nil {
 		return nil, err
+	}
+	if m == ModeDouyin {
+		// Every tab, hidden ones too, for 设置 to offer (#753).
+		return map[string]any{"channels": chs, "all": dyChannels}, nil
 	}
 	return map[string]any{"channels": chs}, nil
 }
@@ -248,7 +280,7 @@ func (c *Core) detail(r *http.Request) (any, error) {
 // fillResume puts the hub's record of the item into a detail the site
 // gave no resume point for.
 func (c *Core) fillResume(m Mode, d *Detail) {
-	if d.ResumePositionSec > 0 || d.Card.ID == "" {
+	if d.ResumePositionSec > 0 || d.Card.ID == "" || (m == ModeHongguo && d.Card.Episode > 0) {
 		return
 	}
 	it, ok := c.env.hub.Get(hubSource(m), d.Card.ID)
@@ -274,7 +306,71 @@ func (c *Core) comments(r *http.Request) (any, error) {
 	if q.Get("id") == "" {
 		return nil, errBadRequest("缺少 id")
 	}
+	if replyID := strings.TrimSpace(q.Get("replyId")); replyID != "" {
+		if replier, ok := a.(commentReplier); ok {
+			return replier.CommentReplies(r.Context(), q.Get("id"), replyID, q.Get("cursor"))
+		}
+		return nil, ErrUnsupported("当前模式不支持展开二级回复")
+	}
 	return a.Comments(r.Context(), q.Get("id"), q.Get("cursor"))
+}
+
+func (c *Core) postComment(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	var req CommentPostRequest
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	req.ID, req.Text = strings.TrimSpace(req.ID), strings.TrimSpace(req.Text)
+	if req.ID == "" {
+		return nil, errBadRequest("缺少 id")
+	}
+	if req.Text == "" {
+		return nil, errBadRequest("评论内容不能为空")
+	}
+	return a.PostComment(r.Context(), req)
+}
+
+func (c *Core) likeComment(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	liker, ok := a.(commentLiker)
+	if !ok {
+		return nil, ErrUnsupported("当前模式不支持给评论点赞")
+	}
+	var req CommentLikeRequest
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	req.ID, req.CommentID = strings.TrimSpace(req.ID), strings.TrimSpace(req.CommentID)
+	if req.ID == "" || req.CommentID == "" {
+		return nil, errBadRequest("缺少 id 或 commentId")
+	}
+	if err := liker.LikeComment(r.Context(), req); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"liked": req.Like}, nil
+}
+
+func (c *Core) emotes(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	p, ok := a.(emoteProvider)
+	if !ok {
+		return nil, ErrUnsupported("当前模式没有表情面板")
+	}
+	pkgs, err := p.Emotes(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"packages": pkgs}, nil
 }
 
 const searchTimeout = 12 * time.Second
@@ -353,7 +449,7 @@ func (c *Core) searchModeMulti(ctx context.Context, m Mode, q, cursor string) []
 	select {
 	case ans := <-got:
 		if ans.err != nil {
-			return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}, Error: ans.err.Error()}}
+			return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}, Error: ans.err.Error(), ErrorCode: asError(ans.err).Code}}
 		}
 		if len(ans.sections) == 0 {
 			return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}}}
@@ -396,9 +492,11 @@ func (c *Core) searchMode(ctx context.Context, m Mode, q, cursor string) SearchS
 	case ans := <-got:
 		if ans.err != nil {
 			sec.Error = ans.err.Error()
+			sec.ErrorCode = asError(ans.err).Code
 			return sec
 		}
 		sec.Items, sec.NextCursor = ans.s.Items, ans.s.NextCursor
+		sec.LocalType3, sec.SkippedType3 = ans.s.LocalType3, ans.s.SkippedType3
 	case <-ctx.Done(): // Douyin's and TikTok's searches take no context
 		sec.Error = hub.ErrTimeout
 	}
@@ -469,7 +567,7 @@ func (c *Core) play(r *http.Request) (any, error) {
 	if s.Headers == nil {
 		s.Headers = map[string]string{}
 	}
-	c.addSession(scope)
+	c.addSession(scope, req.KeepLive)
 	return s, nil
 }
 
@@ -480,6 +578,32 @@ func (c *Core) closePlay(r *http.Request) (any, error) {
 	}
 	c.closeSession(id)
 	return map[string]bool{"ok": true}, nil
+}
+
+func (c *Core) sessionScope(id string) *PlayScope {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	c.mu.Lock()
+	var found *PlayScope
+	for _, s := range c.sessions {
+		if s.id == id {
+			found = s
+			break
+		}
+	}
+	c.mu.Unlock()
+	if found == nil {
+		return nil
+	}
+	found.mu.Lock()
+	released := found.released
+	found.mu.Unlock()
+	if released {
+		return nil
+	}
+	return found
 }
 
 func (c *Core) progress(r *http.Request) (any, error) {
@@ -502,12 +626,26 @@ func (c *Core) progress(r *http.Request) (any, error) {
 		Live: p.Card.IsLive, Duration: time.Duration(p.DurationSec) * time.Second,
 		Progress: time.Duration(p.PositionSec) * time.Second, WatchedAt: time.Now(),
 	}
-	c.env.hub.Record(it)
 	c.profileMu.RLock()
 	var loadedAdapter adapter
 	if l := c.lazyModeOf(p.Source); l != nil {
 		loadedAdapter = l.loaded()
 	}
+	// A companion can record hub history without ever opening a player.
+	// Don't fetch a catalog for those sessionless, episode-less entries.
+	if p.Source == ModeHongguo && (p.SessionID != "" || p.EpisodeID != "" || loadedAdapter != nil) {
+		h, err := c.hongguo()
+		if err == nil {
+			err = h.report(r.Context(), p, true)
+		}
+		if err != nil {
+			c.profileMu.RUnlock()
+			return nil, err
+		}
+		it.TotalEpisodes = p.Card.TotalEpisodes
+		loadedAdapter = nil // Already recorded locally and queued for upload.
+	}
+	c.env.hub.Record(it)
 	if loadedAdapter != nil {
 		go func(a adapter) {
 			defer c.profileMu.RUnlock()
@@ -692,7 +830,7 @@ func (c *Core) itemCard(it hub.Item) MediaCard {
 		Source: m, ID: it.ID, Title: it.Title, Author: it.Author, AuthorID: it.UID,
 		Cover: c.env.ImageURL(m, it.Cover), CoverFormat: "auto", Aspect: Aspect16x9,
 		DurationSec: int(it.Duration.Seconds()), ProgressSec: int(it.Progress.Seconds()),
-		Episode: it.Episode, Ref: it.Ref, IsLive: it.Live, IsVertical: meta.IsVertical,
+		Episode: it.Episode, TotalEpisodes: it.TotalEpisodes, Ref: it.Ref, IsLive: it.Live, IsVertical: meta.IsVertical,
 		Subtitle: meta.Label, Extra: map[string]any{},
 	}
 	if meta.IsVertical {
@@ -821,18 +959,107 @@ func (c *Core) logout(r *http.Request) (any, error) {
 	if err := a.Logout(r.Context()); err != nil {
 		return nil, err
 	}
-	c.env.events.Emit(EvAuthUpdated, map[string]any{"mode": m, "signedIn": false, "account": ""})
+	if _, ok := a.(accountSwitcher); ok { // another saved account may have taken over
+		c.emitAuth(r.Context(), m, a)
+	} else {
+		c.env.events.Emit(EvAuthUpdated, map[string]any{"mode": m, "signedIn": false, "account": ""})
+	}
 	return map[string]bool{"ok": true}, nil
 }
 
-func (c *Core) getSettings(*http.Request) (any, error) { return c.env.settings.Get(), nil }
+// verifier is a mode whose reads can be held back for a verification the
+// app shows (Error.Verify); POST /auth/{mode}/verified says it passed.
+type verifier interface {
+	Verified(ctx context.Context) error
+}
+
+func (c *Core) verified(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	v, ok := a.(verifier)
+	if !ok {
+		return nil, ErrUnsupported("该平台没有可在本机完成的验证")
+	}
+	if err := v.Verified(r.Context()); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+func (c *Core) emitAuth(ctx context.Context, m Mode, a adapter) {
+	st := a.Auth(ctx)
+	c.env.events.Emit(EvAuthUpdated, map[string]any{"mode": m, "signedIn": st.SignedIn, "account": st.Account})
+}
+
+func (c *Core) accountMode(r *http.Request) (Mode, adapter, accountSwitcher, error) {
+	m, a, err := c.pathMode(r)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	as, ok := a.(accountSwitcher)
+	if !ok {
+		return "", nil, nil, ErrUnsupported("该平台不支持多账号")
+	}
+	return m, a, as, nil
+}
+
+// accountsResponse is GET /auth/{mode}/accounts, and what switching or
+// removing one leaves.
+type accountsResponse struct {
+	Accounts []SavedAccount `json:"accounts"`
+}
+
+func (c *Core) accounts(r *http.Request) (any, error) {
+	_, _, as, err := c.accountMode(r)
+	if err != nil {
+		return nil, err
+	}
+	return accountsResponse{Accounts: as.Accounts(r.Context())}, nil
+}
+
+func (c *Core) switchAccount(r *http.Request) (any, error) {
+	return c.changeAccount(r, accountSwitcher.SwitchAccount)
+}
+
+func (c *Core) removeAccount(r *http.Request) (any, error) {
+	return c.changeAccount(r, accountSwitcher.RemoveAccount)
+}
+
+func (c *Core) changeAccount(r *http.Request, change func(accountSwitcher, context.Context, string) error) (any, error) {
+	m, a, as, err := c.accountMode(r)
+	if err != nil {
+		return nil, err
+	}
+	before := a.Auth(r.Context())
+	if err := change(as, r.Context(), r.PathValue("id")); err != nil {
+		return nil, err
+	}
+	if a.Auth(r.Context()) != before { // removing a saved account that is not in use changes nothing
+		c.emitAuth(r.Context(), m, a)
+	}
+	return accountsResponse{Accounts: as.Accounts(r.Context())}, nil
+}
+
+// The category catalog includes hidden tabs so the client can show them again.
+// Keep it out of Settings so a PUT cannot replace or persist the catalog.
+type settingsResponse struct {
+	Settings
+	DouyinPickTabs []FilterOption `json:"douyinPickTabs"`
+}
+
+func (c *Core) getSettings(*http.Request) (any, error) {
+	return settingsResponse{c.env.settings.Get(), dyPicksFilter(dy.Tabs).Options}, nil
+}
 
 func (c *Core) putSettings(r *http.Request) (any, error) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		return nil, err
 	}
-	return c.applySettings(raw)
+	s, err := c.applySettings(raw)
+	return settingsResponse{s, dyPicksFilter(dy.Tabs).Options}, err
 }
 
 // applySettings patches the settings and hands a changed proxy to the
@@ -860,6 +1087,13 @@ func (c *Core) applySettings(patch []byte) (Settings, error) {
 				if _, isPlugin := a.(*pluginMode); !isPlugin {
 					_ = a.SetProxy(cur.ProxyURL)
 				}
+			}
+		}
+	}
+	if old.TVBoxLocalT3 != cur.TVBoxLocalT3 {
+		if l := c.lazyModeOf(ModeTVBox); l != nil {
+			if tv, ok := l.loaded().(*tvboxMode); ok {
+				tv.applyLocalT3()
 			}
 		}
 	}

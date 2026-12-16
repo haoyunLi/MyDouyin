@@ -161,6 +161,7 @@ type LoadDiagnostics struct {
 	SupportedSites int
 	EnabledType3   int
 	SkippedType3   int
+	SkippedDex     int // of SkippedType3, the DEX JAR spiders an Android engine could run
 	SkippedNames   []string
 	HasAlistPG     bool
 	Hint           string
@@ -324,6 +325,14 @@ type ExternalPlayer struct {
 	// mpv's --vf=d3d11vpp=scale=2:scaling-mode=nvidia. A macOS .app opened
 	// with `open -a` takes none.
 	Args []string `json:"args,omitempty"`
+	// Only set for a single mpv launch with an episode queue.
+	MPVPlaylist *MPVPlaylist `json:"-"`
+}
+
+type MPVPlaylist struct {
+	Before, After string
+	Index         int
+	StartSec      int
 }
 
 // SkipRule stores per-title intro/outro skip durations in seconds.
@@ -351,6 +360,7 @@ type State struct {
 	ExternalPlayerID  string              `json:"externalPlayerId,omitempty"`
 	CustomPlayerPath  string              `json:"customPlayerPath,omitempty"`
 	Libraries         []RemoteLibrary     `json:"libraries,omitempty"`
+	DanmakuSource     string              `json:"danmakuSource,omitempty"`
 	TMDBKey           string              `json:"tmdbKey,omitempty"`
 	FilterAds         *bool               `json:"filterAds,omitempty"`
 	SearchHistory     []string            `json:"searchHistory,omitempty"`

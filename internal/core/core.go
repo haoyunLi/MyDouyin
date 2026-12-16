@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"douyin/internal/companion"
 	"douyin/internal/hub"
 	"douyin/internal/media"
 	"douyin/internal/netproxy"
@@ -57,6 +58,9 @@ type Core struct {
 	plugins     *plugin.Registry
 	ownsPlugins bool
 
+	marketMu sync.Mutex
+	market   []plugin.MarketItem // the last market fetched, for installs by id
+
 	modesMu     sync.Mutex
 	modes       map[Mode]*lazyMode
 	pluginModes map[Mode]plugin.Manifest
@@ -76,18 +80,36 @@ type Core struct {
 	comp      *companionState
 	hidden    *hiddenStore
 	update    tvUpdater
+	downloads *downloads
 
 	mu       sync.Mutex
 	sessions []*PlayScope // newest last; the oldest beyond keepSessions are released
+
+	diagMu       sync.RWMutex
+	diagSnapshot DiagnosticsSnapshot
 }
 
 // keepSessions is how many play sessions keep their streams: the one
 // playing, the one before (a quick back), and one preloaded.
 const keepSessions = 3
 
+// maxKeepSessions returns the session retention budget for the current OS.
+// The iOS and Android phone apps keep 4 sessions so [prev, current, next1,
+// next2] coexist during 3-slot warm preloading without evicting one another.
+func maxKeepSessions() int {
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		return 4
+	}
+	return keepSessions
+}
+// maxMultiLiveSessions is how many live sessions a KeepLive play keeps
+// pulling at once: the iOS app's 1+2 and 2x2 live grids.
+const maxMultiLiveSessions = 4
+
 // Start starts a core over dataDir and cacheDir. It points the process's
 // config, cache and temp directories there, as the packages find their
-// files through os.UserConfigDir (Douyin's and TikTok's cookies).
+// files through os.UserConfigDir (Douyin's and TikTok's cookies). iOS is
+// the exception: see checkIOSDataDir.
 func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	if dataDir == "" || cacheDir == "" {
 		return nil, errors.New("core: dataDir and cacheDir are required")
@@ -99,8 +121,14 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	}
 	// An update APK has served its purpose once the core starts again (#304).
 	_ = os.RemoveAll(filepath.Join(cacheDir, "update"))
-	for k, v := range map[string]string{"HOME": dataDir, "XDG_CONFIG_HOME": dataDir, "XDG_CACHE_HOME": cacheDir} {
-		os.Setenv(k, v)
+	if runtime.GOOS == "ios" {
+		if err := checkIOSDataDir(dataDir); err != nil {
+			return nil, err
+		}
+	} else {
+		for k, v := range map[string]string{"HOME": dataDir, "XDG_CONFIG_HOME": dataDir, "XDG_CACHE_HOME": cacheDir} {
+			os.Setenv(k, v)
+		}
 	}
 	if runtime.GOOS == "android" { // its default, /data/local/tmp, is not the app's to write
 		os.Setenv("TMPDIR", cacheDir)
@@ -161,6 +189,7 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	c.syncPluginModes()
 	c.env.settings.updateAllModes(c.allModes())
 	registerEnvCore(c.env, c)
+	c.downloads = openDownloads(c)
 	if err := c.listen(); err != nil {
 		c.Stop()
 		return nil, err
@@ -207,41 +236,13 @@ func (c *Core) remoteWebURL() string {
 	return "http://" + net.JoinHostPort(lanIP(), c.remotePort) + "/remote?k=" + c.remoteKey
 }
 
-type lanIface struct {
-	name  string
-	flags net.Flags
-	addrs []net.Addr
-}
-
 // lanIP finds the IPv4 address to advertise in the phone remote's QR code.
 func lanIP() string {
-	var routeIP net.IP
-	if conn, err := net.Dial("udp4", "223.5.5.5:53"); err == nil {
-		routeIP = conn.LocalAddr().(*net.UDPAddr).IP // dialing UDP sends nothing
-		conn.Close()
-	}
-	all, _ := net.Interfaces()
-	var ifaces []lanIface
-	listed := false
-	for _, iface := range all {
-		addrs, _ := iface.Addrs()
-		ifaces = append(ifaces, lanIface{iface.Name, iface.Flags, addrs})
-		listed = listed || len(addrs) > 0
-	}
-	if !listed { // Android 11+ denies the netlink socket behind net.Interfaces (#306)
-		if alt, err := ifconfIfaces(); err == nil {
-			ifaces = alt
-		}
-	}
-	return pickLANIP(routeIP, ifaces)
+	return pickLANIP(companion.RouteIPv4(), companion.LocalInterfaces())
 }
 
-func (iface lanIface) up() bool {
-	return iface.flags&net.FlagUp != 0 && iface.flags&(net.FlagLoopback|net.FlagPointToPoint) == 0
-}
-
-func (iface lanIface) virtualName() bool {
-	name := strings.ToLower(iface.name)
+func virtualRemoteInterface(name string) bool {
+	name = strings.ToLower(name)
 	if strings.TrimRight(name, "0123456789") == "lo" { // lo, lo0, etc.
 		return true
 	}
@@ -262,18 +263,14 @@ var (
 	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
 )
 
-func pickLANIP(routeIP net.IP, ifaces []lanIface) string {
+func pickLANIP(routeIP net.IP, ifaces []companion.LANInterface) string {
 	best, bestRank := "127.0.0.1", -1
 	for _, iface := range ifaces {
-		if !iface.up() {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
 			continue
 		}
-		virtual := iface.virtualName()
-		for _, addr := range iface.addrs {
-			n, ok := addr.(*net.IPNet)
-			if !ok {
-				continue
-			}
+		virtual := virtualRemoteInterface(iface.Name)
+		for _, n := range iface.IPv4 {
 			ip, ok := netip.AddrFromSlice(n.IP.To4())
 			if !ok || !ip.IsGlobalUnicast() || benchmarkPrefix.Contains(ip) {
 				continue
@@ -326,6 +323,9 @@ func (c *Core) Stop() {
 		if s != nil {
 			_ = s.Shutdown(ctx)
 		}
+	}
+	if c.downloads != nil {
+		c.downloads.close()
 	}
 	c.mu.Lock()
 	sessions := c.sessions
@@ -588,15 +588,30 @@ func (e *env) loadedPeerMode(m Mode) adapter {
 
 // addSession keeps s and releases the sessions it pushes out. When s is a live
 // session, older live sessions are released immediately so background FLV/TS/SABR
-// live pullers never stack up across channel switches (#468).
-func (c *Core) addSession(s *PlayScope) {
+// live pullers never stack up across channel switches (#468). A keepLive live
+// session joins a live grid instead: the older live sessions stay, up to
+// maxMultiLiveSessions with s, and do not count against keepSessions.
+func (c *Core) addSession(s *PlayScope, keepLive bool) {
 	c.mu.Lock()
 	var drop []*PlayScope
-	if s.isLive() {
-		kept := make([]*PlayScope, 0, len(c.sessions))
+	live := s.isLive()
+	grid := live && keepLive
+	if live {
+		older := 0 // older live sessions s keeps beside it
+		if grid {
+			older = maxMultiLiveSessions - 1
+		}
+		lives := 0
 		for _, old := range c.sessions {
 			if old.isLive() {
+				lives++
+			}
+		}
+		kept := make([]*PlayScope, 0, len(c.sessions))
+		for _, old := range c.sessions { // oldest first
+			if lives > older && old.isLive() {
 				drop = append(drop, old)
+				lives--
 			} else {
 				kept = append(kept, old)
 			}
@@ -604,7 +619,7 @@ func (c *Core) addSession(s *PlayScope) {
 		c.sessions = kept
 	}
 	c.sessions = append(c.sessions, s)
-	if n := len(c.sessions) - keepSessions; n > 0 {
+	if n := len(c.sessions) - maxKeepSessions(); n > 0 && !grid {
 		drop = append(drop, c.sessions[:n]...)
 		c.sessions = append([]*PlayScope(nil), c.sessions[n:]...)
 	}
@@ -612,6 +627,29 @@ func (c *Core) addSession(s *PlayScope) {
 	for _, old := range drop {
 		old.release()
 	}
+}
+
+// checkIOSDataDir holds the iOS path invariant: dataDir is the app's
+// Application Support directory. iOS keeps the process's HOME, the app
+// container that Foundation, WKWebView and UserDefaults read, so
+// os.UserConfigDir() is $HOME/Library/Application Support whatever the core
+// sets. dy and tiktok keep their cookies under it, and Start puts the profile
+// (Douyin/) and plugins beside them; with dataDir the same directory,
+// hub.json, tv-settings.json and crash.log join them, and the core's files
+// live in Application Support and cacheDir alone.
+func checkIOSDataDir(dataDir string) error {
+	profile, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	d, err := os.Stat(dataDir)
+	if err != nil {
+		return err
+	}
+	if p, err := os.Stat(profile); err != nil || !os.SameFile(d, p) {
+		return errors.New("core: on iOS dataDir must be Application Support (" + profile + "), not " + dataDir)
+	}
+	return nil
 }
 
 // closeSession removes and releases the play session with id (#468).

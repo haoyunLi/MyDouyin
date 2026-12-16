@@ -60,6 +60,8 @@ type Client struct {
 	transCache      map[string]string
 	transCooldown   [3]time.Time
 	owners          map[string]owner // by author name, see FillOwners
+	accounts        []SavedAccount   // the logins kept, see accounts.go
+	activeID        string           // the saved account the session is
 
 	nowFn func() time.Time
 }
@@ -93,6 +95,7 @@ func New(cfg Config) *Client {
 		c.mediaHTTP = &http.Client{Transport: tr}
 	}
 	c.loadSavedSession()
+	c.loadSavedAccounts()
 	return c
 }
 
@@ -284,8 +287,8 @@ func (c *Client) topicWall(ctx context.Context) (FeedPage, error) {
 				continue
 			}
 			more = true
-			if v := l[i]; !seen[v.ID] {
-				seen[v.ID] = true
+			if v := l[i]; !seen[v.CardKey()] {
+				seen[v.CardKey()] = true
 				items = append(items, v)
 			}
 		}
@@ -753,6 +756,14 @@ func (c *Client) Watch(ctx context.Context, videoID string) (*WatchSession, erro
 // subscriber count, chapters, related videos, comments token) via WEB /next
 // and the signed-in account's liked/subscribed state via TV /next concurrently.
 func (c *Client) WatchDetail(ctx context.Context, videoID, channelID string, needPage bool) (VideoDetail, error) {
+	return c.watchDetail(ctx, videoID, channelID, "", needPage)
+}
+
+func (c *Client) WatchDetailInPlaylist(ctx context.Context, videoID, channelID, playlistID string) (VideoDetail, error) {
+	return c.watchDetail(ctx, videoID, channelID, playlistID, true)
+}
+
+func (c *Client) watchDetail(ctx context.Context, videoID, channelID, playlistID string, needPage bool) (VideoDetail, error) {
 	id := ExtractVideoID(videoID)
 	if id == "" {
 		return VideoDetail{}, fmt.Errorf("yt: 无效视频 ID %q", videoID)
@@ -768,28 +779,41 @@ func (c *Client) WatchDetail(ctx context.Context, videoID, channelID string, nee
 		pageErr error
 		tvDoc   map[string]any
 	)
+	nextBody := func() map[string]any {
+		body := map[string]any{"videoId": id}
+		if playlistID != "" {
+			body["playlistId"] = playlistID
+		}
+		return body
+	}
 	if needPage {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			pageDoc, pageErr = c.postInnerTube(ctx, "next", map[string]any{"videoId": id})
+			pageDoc, pageErr = c.postInnerTube(ctx, "next", nextBody())
 		}()
 	}
 	if needTV {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tvDoc, _ = c.postTVInnerTube(ctx, "next", map[string]any{"videoId": id})
+			tvDoc, _ = c.postTVInnerTube(ctx, "next", nextBody())
 		}()
 	}
 	wg.Wait()
 
-	detail := VideoDetail{Video: Video{ID: id, ChannelID: channelID}}
+	detail := VideoDetail{Video: Video{ID: id, ChannelID: channelID, PlaylistID: playlistID}}
 	if pageDoc != nil {
 		parseWatchInitialData(pageDoc, &detail)
 		detail.Chapters = parseChapters(pageDoc, detail.FullDescription)
 	}
 	if tvDoc != nil {
+		if playlistID != "" {
+			// The TV request carries the signed-in account's personalized mix.
+			if list := parseTVPlaylist(tvDoc, playlistID); len(list.Items) > 0 {
+				detail.Playlist = list
+			}
+		}
 		detail.Liked = tvLiked(tvDoc, id)
 		detail.Subscribed = tvSubscribed(tvDoc, detail.ChannelID)
 	}
@@ -1090,7 +1114,29 @@ func (c *Client) AddToWatchLater(ctx context.Context, videoID string) error {
 	return err
 }
 
+// RemoveFromWatchLater takes videoID off 稍后观看 (#758).
+func (c *Client) RemoveFromWatchLater(ctx context.Context, videoID string) error {
+	if !c.HasSession() {
+		return ErrNeedLogin
+	}
+	_, err := c.postAuthInnerTube(ctx, "browse/edit_playlist", map[string]any{
+		"playlistId": "WL",
+		"actions": []map[string]any{
+			{"removedVideoId": videoID, "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID"},
+		},
+	})
+	return err
+}
+
+// Logout signs the active account out and forgets it; another saved
+// account, if any, takes its place.
 func (c *Client) Logout() error {
+	c.mu.RLock()
+	id := c.activeID
+	c.mu.RUnlock()
+	if id != "" {
+		return c.RemoveAccount(id)
+	}
 	c.mu.Lock()
 	c.replaceSessionLocked(persistedSession{})
 	c.mu.Unlock()

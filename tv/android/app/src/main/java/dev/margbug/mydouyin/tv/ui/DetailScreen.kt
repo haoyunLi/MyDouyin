@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -37,6 +38,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -49,9 +51,15 @@ import dev.margbug.mydouyin.tv.core.Detail
 import dev.margbug.mydouyin.tv.core.Episode
 import dev.margbug.mydouyin.tv.core.InteractAction
 import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.image.downloadCover
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
 import dev.margbug.mydouyin.tv.remote.RemoteKey
+import dev.margbug.mydouyin.tv.ui.phone.CommentScope
+import dev.margbug.mydouyin.tv.ui.phone.CommentTarget
+import dev.margbug.mydouyin.tv.ui.phone.CommentsController
+import dev.margbug.mydouyin.tv.ui.phone.PhoneCommentsSheet
+import dev.margbug.mydouyin.tv.ui.phone.PhoneDetailScreen
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
@@ -93,11 +101,82 @@ internal fun buildDetailEpisodeGroups(
 @Composable
 fun DetailScreen(vm: AppViewModel, blocked: Boolean) {
     val ui = vm.detail ?: return
+    val isTv = LocalIsTv.current
+    var episodesReversed by rememberSaveable(ui.card.source.id, ui.card.id, ui.routeId) { mutableStateOf(false) }
+    if (!isTv) {
+        // A phone keeps the phone page in landscape too; only a tablet gets the wide layout.
+        if (LocalTouchLayout.current == TouchLayout.Phone) {
+            PhoneDetailScreen(
+                vm = vm,
+                ui = ui,
+                blocked = blocked,
+                episodesReversed = episodesReversed,
+                onToggleEpisodeOrder = {
+                    episodesReversed = !episodesReversed
+                    vm.selectEpisodeGroup(0)
+                },
+                commentsSheet = { card, epId, onDismiss ->
+                    val core = vm.client
+                    if (core == null) {
+                        LaunchedEffect(Unit) {
+                            vm.showToast("评论暂不可用")
+                            onDismiss()
+                        }
+                    } else {
+                        val scope = rememberCoroutineScope()
+                        val epNum = remember(ui.load.valueOrNull, epId) {
+                            val eps = ui.load.valueOrNull?.routes?.flatMap { it.episodes }.orEmpty()
+                            val idx = epId?.let { id -> eps.indexOfFirst { it.id == id } } ?: -1
+                            if (idx >= 0) idx + 1 else 0
+                        }
+                        val target = remember(card.source, card.id, epId, epNum) {
+                            CommentTarget(
+                                mode = card.source,
+                                itemId = card.id,
+                                episodeId = epId.orEmpty(),
+                                episodeNumber = epNum,
+                            )
+                        }
+                        val controller = remember(target, core) {
+                            CommentsController(
+                                core = core,
+                                scope = scope,
+                                target = target,
+                                initialScope = CommentScope.SERIES,
+                                onMessage = { vm.showToast(it) },
+                            )
+                        }
+                        PhoneCommentsSheet(controller, core, vm::startVerification, onDismiss)
+                    }
+                },
+            )
+            return
+        }
+        WideDetailScreen(vm, ui, blocked, isTv = false, episodesReversed) {
+            episodesReversed = !episodesReversed
+            vm.selectEpisodeGroup(0)
+        }
+        return
+    }
+    WideDetailScreen(vm, ui, blocked, isTv = true, episodesReversed) {
+        episodesReversed = !episodesReversed
+        vm.selectEpisodeGroup(0)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun WideDetailScreen(
+    vm: AppViewModel,
+    ui: DetailUi,
+    blocked: Boolean,
+    isTv: Boolean,
+    episodesReversed: Boolean,
+    onToggleEpisodeOrder: () -> Unit,
+) {
     val det = ui.load.valueOrNull
     val card = det?.card ?: ui.card
-    val isTv = LocalIsTv.current
     val play = remember { FocusRequester() }
-    var episodesReversed by rememberSaveable(ui.card.source.id, ui.card.id, ui.routeId) { mutableStateOf(false) }
     val ground = TvColors.ground
     Box(
         Modifier
@@ -149,10 +228,7 @@ fun DetailScreen(vm: AppViewModel, blocked: Boolean) {
                         play = play,
                         isTv = isTv,
                         episodesReversed = episodesReversed,
-                        onToggleEpisodeOrder = {
-                            episodesReversed = !episodesReversed
-                            vm.selectEpisodeGroup(0)
-                        },
+                        onToggleEpisodeOrder = onToggleEpisodeOrder,
                     )
                 }
             }
@@ -178,7 +254,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
     val route = det.routes.firstOrNull { it.id == ui.routeId } ?: det.routes.firstOrNull()
     val episodes = route?.episodes.orEmpty()
     val resumeEp = episodes.firstOrNull { it.index == det.resumeEpisodeIndex }
-    val source = (det.card ?: ui.card).source
+    val card = det.card ?: ui.card
+    val source = card.source
+    val collection = card.isCollection && episodes.size > 1
     // A book (MyFanqie) reads its chapters; it has been read when the core names a resume route.
     val book = source == Mode.FANQIE
     val audio = source == Mode.XIMALAYA
@@ -190,6 +268,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                 when {
                     book && canResume -> "继续阅读 ${resumeEp.title}"
                     book -> "开始阅读"
+                    collection && canResume -> "继续播放 第${resumeEp.index + 1}集 ${formatTime(det.resumePositionSec.toLong())}"
+                    collection && det.resumeEpisodeIndex > 0 -> "从第${det.resumeEpisodeIndex + 1}集连播"
+                    collection -> "全部播放"
                     canResume -> "继续播放 ${resumeEp.title.ifEmpty { "第${resumeEp.index + 1}集" }} ${formatTime(det.resumePositionSec.toLong())}"
                     audio && resumeEp != null && det.resumeEpisodeIndex > 0 -> "播放 ${resumeEp.title.ifEmpty { "第${resumeEp.index + 1}集" }}"
                     else -> "播放"
@@ -199,7 +280,11 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                 selected = true,
                 leading = "▶",
             )
-            if (canResume) PillButton(if (book) "从第一章读" else "从头播放", { vm.playFromDetail(episodes.firstOrNull()?.index ?: 0, resume = false) })
+            if (collection && (canResume || det.resumeEpisodeIndex > 0)) {
+                PillButton("从头全部播放", { vm.playFromDetail(episodes.first().index, resume = false) })
+            } else if (canResume) {
+                PillButton(if (book) "从第一章读" else "从头播放", { vm.playFromDetail(episodes.firstOrNull()?.index ?: 0, resume = false) })
+            }
             if (det.canCollect) {
                 val label = when {
                     book -> if (det.collected) "已在书架" else "加入书架"
@@ -207,6 +292,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                     else -> if (det.collected) "已收藏" else "收藏"
                 }
                 PillButton(label, { vm.toggleDetailAction(InteractAction.COLLECT) }, selected = det.collected, leading = if (det.collected) "★" else "☆")
+            }
+            if (card.cover.isNotBlank()) {
+                PillButton("下载封面", { vm.downloadCover(vm.coverUrl(card)) }, leading = "↓")
             }
             if (det.canFollow) {
                 val followText = if (source == Mode.LIVE) {
@@ -283,8 +371,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                             val here = canResume && ep.index == det.resumeEpisodeIndex
                             PillButton(
                                 ep.title.ifEmpty { "第${ep.index + 1}集" },
-                                { vm.playFromDetail(ep.index, resume = here) },
+                                { vm.playFromDetail(ep.index, resume = source == Mode.HONGGUO || here) },
                                 selected = here,
+                                watched = ep.watched,
                             )
                         }
                     }
@@ -339,9 +428,23 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
         item("related") {
             Column {
                 SectionTitle(if (source == Mode.HONGGUO) "相关作品" else "相关推荐")
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), contentPadding = PaddingValues(vertical = 10.dp, horizontal = 6.dp), modifier = Modifier.focusRestorer()) {
-                    itemsIndexed(det.related, key = { i, c -> "${c.source.id}:${c.id}:$i" }) { _, c ->
-                        MediaCardView(c, if (c.aspect == Aspect.LANDSCAPE) Aspect.LANDSCAPE else Aspect.POSTER, onClick = { vm.openDetail(c) })
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    contentPadding = PaddingValues(vertical = 10.dp, horizontal = 6.dp),
+                    modifier = Modifier.onFocusChanged {
+                        if (!it.hasFocus && (vm.focusedTarget as? FocusedTarget.Card)?.list === det.related) {
+                            vm.onNonCardContentFocused()
+                        }
+                    }.focusRestorer(),
+                ) {
+                    itemsIndexed(det.related, key = { i, c -> "${c.source.id}:${c.id}:$i" }) { i, c ->
+                        val key = "related/${c.id}/$i"
+                        MediaCardView(
+                            c, if (c.aspect == Aspect.LANDSCAPE) Aspect.LANDSCAPE else Aspect.POSTER,
+                            onClick = { vm.openDetail(c) },
+                            onLongClick = { vm.openCardMenu(c, key, det.related, null) },
+                            onFocused = { vm.onCardFocused(c, key, det.related) },
+                        )
                     }
                 }
             }

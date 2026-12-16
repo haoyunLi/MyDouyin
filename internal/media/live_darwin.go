@@ -1,3 +1,5 @@
+//go:build darwin && !ios
+
 package media
 
 import (
@@ -245,13 +247,24 @@ func openStreamOptions(ctx context.Context, url string, opts StreamOptions, vod,
 // BytesProgress returns total upstream bytes received on this stream's
 // loopback proxy route and the timestamp of the last received chunk (#408).
 func (l *Live) BytesProgress() (int64, time.Time) {
+	return l.loopbackRoute().progress()
+}
+
+func (l *Live) loopbackRoute() *proxyRoute {
 	if l == nil {
-		return 0, time.Time{}
+		return nil
 	}
 	l.mu.Lock()
-	r := l.route
-	l.mu.Unlock()
-	return r.progress()
+	defer l.mu.Unlock()
+	return l.route
+}
+
+func (l *Live) LoopbackMediaUnreached() bool {
+	return l.loopbackRoute().mediaUnreached()
+}
+
+func (l *Live) LoopbackStallDiagnostic(reason string) (diagLine, userHint string) {
+	return l.loopbackRoute().stallDiagnostic(reason)
 }
 
 // openDASH plays the DASH stream the proxy serves at proxyURL from its two
@@ -462,7 +475,10 @@ func (l *Live) SetMuted(m bool) {
 	}
 }
 
-// SetVolume sets the stream's sound, from 0 to 1.
+// SetVolume sets the stream's sound, from 0 to MaxVolumeGain. AVPlayer's
+// volume does up to 1; a proxied live stream's sound takes the rest on its
+// way to the segments (live_boost_darwin.go), as soon as they reach the
+// player. Anything else stops at 1.
 func (l *Live) SetVolume(v float64) {
 	if math.IsNaN(v) {
 		return
@@ -470,7 +486,7 @@ func (l *Live) SetVolume(v float64) {
 	defer autorelease()()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.userVol = clamp(v, 0, 1)
+	l.userVol = clamp(v, 0, MaxVolumeGain)
 	if !l.closed {
 		l.applyVolumeLocked()
 	}
@@ -526,7 +542,10 @@ func (l *Live) setLoudness(opts StreamOptions, hls bool) {
 // leveler unless the tap levels the audio itself.
 func (l *Live) applyVolumeLocked() {
 	l.tapApplied = l.tap != nil && l.tap.active.Load()
-	l.player.Send(sel("setVolume:"), float32(l.leveler.EffectiveVolume(l.userVol, l.normEnabled && !l.tapApplied)))
+	l.player.Send(sel("setVolume:"), float32(l.leveler.EffectiveVolume(min(l.userVol, 1), l.normEnabled && !l.tapApplied)))
+	if l.route != nil && l.route.flv != nil && l.route.flv.live {
+		l.route.flv.setBoost(max(l.userVol, 1))
+	}
 }
 
 // levelLocked attaches the tap once the item is ready, and gives the user's
@@ -718,7 +737,9 @@ func (l *Live) markAudioOnly() {
 
 // Player returns nil on macOS, where Live presents through AVPlayerLayer or
 // AVPlayerItemVideoOutput rather than mygo/ui/video.
-func (l *Live) Player() *ui.VideoPlayer { return nil }
+func (l *Live) Player() *ui.VideoPlayer     { return nil }
+func (l *Live) SourcePlayer() *SourcePlayer { return nil }
+func (l *Live) UsedSourceReader() bool      { return false }
 func (l *Live) Sync() {
 	l.mu.Lock()
 	need := !l.closed && l.normEnabled && ((!l.tapDone && !l.hls) || (l.tap != nil && l.tap.active.Load() != l.tapApplied))

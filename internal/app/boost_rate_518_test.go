@@ -155,6 +155,38 @@ func TestBoostRateDouyinHoldAndRelease(t *testing.T) {
 	}
 }
 
+func TestBiliPausedForwardResumes(t *testing.T) {
+	a, tt := newBiliPlayingApp(t, &stubBiliService{})
+	bp := a.bili.player
+	waitUntil(t, a, tt, "video ready", func() bool { return bp.pl.vp != nil && !bp.loading })
+	tt.KeyDown(ui.KeySpace)
+	tt.Frame()
+	tt.KeyUp(ui.KeySpace)
+	tt.Frame()
+	if !bp.paused {
+		t.Fatal("space did not pause")
+	}
+	start := bp.currentPos()
+	tt.KeyDown(ui.KeyRight)
+	tt.Advance(boostHoldDelay)
+	if bp.paused || !bp.pl.vp.Playing() || a.rate() != 2 || bp.currentPos() != start {
+		t.Fatalf("hold: playing=%v rate=%g position=%v", bp.pl.vp.Playing(), a.rate(), bp.currentPos())
+	}
+	tt.KeyUp(ui.KeyRight)
+	tt.Frame()
+	if bp.paused || !bp.pl.vp.Playing() || a.rate() != 1 || bp.currentPos() != start {
+		t.Fatalf("release: playing=%v rate=%g position=%v", bp.pl.vp.Playing(), a.rate(), bp.currentPos())
+	}
+	tt.Key(0, ui.KeySpace)
+	tt.Frame()
+	tt.Key(0, ui.KeyRight)
+	tt.Frame()
+	tt.Frame()
+	if bp.paused || !bp.pl.vp.Playing() || bp.currentPos() != start+5*time.Second || !tt.HasText("+5秒") {
+		t.Fatalf("tap: playing=%v position=%v", bp.pl.vp.Playing(), bp.currentPos())
+	}
+}
+
 func TestBoostRateBilibiliHoldAndRelease(t *testing.T) {
 	t.Parallel()
 	a, tt := newBiliPlayingApp(t, &stubBiliService{})

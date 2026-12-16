@@ -35,9 +35,8 @@ func openTestMP4Live(t *testing.T) (l *Live, route *proxyRoute, proxyURL string,
 		cdn.Close()
 		t.Fatal("missing proxy route")
 	}
-	// Open a real Media Foundation player before attaching a synthetic active
-	// mp4Split so the initial player is a genuine MF engine.
-	oldVP, err := openVideoURL(proxyURL)
+	// The initial engine must not read the proxy while we install route.mp4.
+	oldVP, err := openVideoFile(path)
 	if err != nil {
 		rel()
 		cdn.Close()
@@ -176,6 +175,7 @@ func TestRestoreNativeDoesNotBlockSyncOnSlowUpstream(t *testing.T) {
 // Closing Live while restoreNative is still opening in the background must
 // neither block Close nor leak/crash when the background open finishes (#393).
 func TestRestoreNativeCloseWhileOpeningInFlight(t *testing.T) {
+	isolatePlayback(t)
 	l, _, _, cleanup := openTestMP4Live(t)
 	defer cleanup()
 
@@ -215,6 +215,9 @@ func TestRestoreNativeCloseWhileOpeningInFlight(t *testing.T) {
 		t.Fatalf("Close() blocked for %v while restore was in flight", took)
 	}
 
+	if ShutdownPlayback(20 * time.Millisecond) {
+		t.Error("shutdown did not wait for the native open")
+	}
 	close(release)
 	select {
 	case <-finished:
@@ -261,19 +264,18 @@ func TestRestoreNativeCloseBeforeSwapClosesRestoredPlayer(t *testing.T) {
 	}
 }
 
-// If background openVideoURL fails, restoreNative clears s.native and stops
-// retrying so the error surfaces to the owner instead of looping forever (#393).
-func TestRestoreNativeFailureClearsNativeAndStopsRetrying(t *testing.T) {
+func TestRestoreNativeFailureSurfacesAndStopsRetrying(t *testing.T) {
 	l, _, _, cleanup := openTestMP4Live(t)
 	defer cleanup()
 
+	want := errors.New("simulated native open failure")
 	var calls atomic.Int32
 	done := make(chan struct{})
 	origOpen := openNativeVideoURL
 	openNativeVideoURL = func(string) (*ui.VideoPlayer, error) {
 		calls.Add(1)
 		defer close(done)
-		return nil, errors.New("simulated native open failure")
+		return nil, want
 	}
 	defer func() { openNativeVideoURL = origOpen }()
 
@@ -290,10 +292,7 @@ func TestRestoreNativeFailureClearsNativeAndStopsRetrying(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		l.mu.Lock()
-		doneFlag := l.split != nil && !l.split.restoring && l.split.native == ""
-		l.mu.Unlock()
-		if doneFlag {
+		if _, err := l.Frame(); errors.Is(err, want) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -301,6 +300,9 @@ func TestRestoreNativeFailureClearsNativeAndStopsRetrying(t *testing.T) {
 
 	l.Sync()
 	l.Sync()
+	if _, err := l.Frame(); !errors.Is(err, want) {
+		t.Fatalf("Frame error = %v, want %v", err, want)
+	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("openNativeVideoURL called %d times after failure, want 1", got)
 	}

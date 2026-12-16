@@ -68,6 +68,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -76,6 +77,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import dev.margbug.mydouyin.tv.R
 import dev.margbug.mydouyin.tv.core.Aspect
 import dev.margbug.mydouyin.tv.core.CompanionPeer
 import dev.margbug.mydouyin.tv.core.MediaCard
@@ -89,6 +91,13 @@ import dev.margbug.mydouyin.tv.core.TvUpdate
 import dev.margbug.mydouyin.tv.core.VideoScaleMode
 import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.core.isUserCard
+import dev.margbug.mydouyin.tv.core.pickId
+import dev.margbug.mydouyin.tv.player.DANMAKU_LINES
+import dev.margbug.mydouyin.tv.player.danmakuLinesLabel
+import dev.margbug.mydouyin.tv.ui.phone.PhoneCompanionScreen
+import dev.margbug.mydouyin.tv.ui.phone.PhoneLibraryScreen
+import dev.margbug.mydouyin.tv.ui.phone.PhoneSearchScreen
+import dev.margbug.mydouyin.tv.ui.phone.PhoneSettingsScreen
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
@@ -103,7 +112,7 @@ private val LETTER_KEYS = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789").map { it.toSt
 @Composable
 fun SearchPane(vm: AppViewModel) {
     if (!LocalIsTv.current) {
-        TouchSearchPane(vm)
+        if (LocalCompactTouch.current) PhoneSearchScreen(vm) else TouchSearchPane(vm)
         return
     }
     val s = vm.search
@@ -174,7 +183,7 @@ fun SearchPane(vm: AppViewModel) {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(vertical = 6.dp, horizontal = 8.dp),
             ) {
-                item { Text(if (s.text.isEmpty()) "热搜与最近" else "猜你想搜", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim) }
+                item { Text(if (s.text.isNotEmpty()) "猜你想搜" else if (s.suggest.hot.isEmpty()) "最近搜索" else "热搜与最近", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim) }
                 itemsIndexed(candidates, key = { i, word -> "$word:$i" }) { _, word ->
                     val recent = word in s.suggest.recent
                     PillButton(
@@ -221,19 +230,21 @@ private fun SearchScopeButton(query: String, submission: SearchSubmission?, subm
     PillButton(if (all) "仅搜索当前模式" else "在所有来源中搜索", { submit(query, !all) })
 }
 
+internal fun sectionGridAspect(section: SearchSection): Aspect {
+    val counts = section.items.groupingBy {
+        if (it.source.vertical || it.isVertical) Aspect.VERTICAL else it.aspect
+    }.eachCount()
+    val landscape = counts[Aspect.LANDSCAPE] ?: 0
+    if (landscape * 2 >= section.items.size) return Aspect.LANDSCAPE
+    return counts.filterKeys { it != Aspect.LANDSCAPE }.maxBy { it.value }.key
+}
+
 internal fun searchGridColumns(availableWidth: Dp, isTv: Boolean, aspect: Aspect): Int {
     val spacing = 12.dp
-    val targetWidth = if (isTv) {
-        if (aspect == Aspect.LANDSCAPE) 160.dp else 104.dp
-    } else {
-        cardWidth(aspect)
-    }
+    if (!isTv) return touchGridColumns(availableWidth, aspect, spacing)
+    val targetWidth = if (aspect == Aspect.LANDSCAPE) 160.dp else 104.dp
     val cols = tabletColumns((availableWidth - 12.dp).coerceAtLeast(targetWidth), targetWidth, spacing)
-    return if (isTv) {
-        cols.coerceIn(2, if (aspect == Aspect.LANDSCAPE) 4 else 5)
-    } else {
-        cols.coerceAtLeast(if (aspect == Aspect.LANDSCAPE) 2 else 3)
-    }
+    return cols.coerceIn(2, if (aspect == Aspect.LANDSCAPE) 4 else 5)
 }
 
 internal fun nearRowEnd(lastVisible: Int?, total: Int): Boolean =
@@ -248,11 +259,18 @@ private fun LazyListScope.searchResultItems(
     result: SearchResponse,
     availableWidth: Dp,
     isTv: Boolean,
+    gridInset: Dp = 4.dp,
 ) {
     val scope = submission.mode?.let { vm.modeInfo(it).label } ?: "所有来源"
     val singleMode = submission.mode != null
+    val hongguo = submission.mode == Mode.HONGGUO
+    val list = hongguo && vm.hongguoList
     item(key = "search-header") {
-        Text("「${submission.query}」的结果 · $scope", style = MaterialTheme.typography.titleLarge, color = TvColors.text)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("「${submission.query}」的结果 · $scope", style = MaterialTheme.typography.titleLarge,
+                color = TvColors.text, modifier = Modifier.weight(1f))
+            if (hongguo) HongguoLayoutButton(vm)
+        }
     }
     result.sections.forEach { section ->
         val secKey = section.sectionKey
@@ -260,13 +278,12 @@ private fun LazyListScope.searchResultItems(
         val countSuffix = if (section.nextCursor.isNotEmpty()) "+" else ""
         item(key = "sec-title:$secKey") {
             SectionTitle("${section.label} · ${section.items.size}$countSuffix", Modifier.padding(top = 4.dp, bottom = 2.dp))
-        }
-        if (section.error.isNotEmpty()) {
-            item(key = "sec-err:$secKey") {
-                Text(section.error, style = MaterialTheme.typography.bodySmall, color = TvColors.textFaint)
+            if (section.source == Mode.TVBOX && vm.settings.tvboxLocalT3) {
+                T3Diagnostics(section.localType3, section.skippedType3)
             }
-        } else if (section.items.isEmpty()) {
-            if (singleMode) {
+        }
+        if (section.items.isEmpty()) {
+            if (singleMode && section.error.isEmpty()) {
                 item(key = "sec-empty:$secKey") {
                     Text("没有找到相关结果", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
                 }
@@ -289,26 +306,28 @@ private fun LazyListScope.searchResultItems(
                 }
             }
         } else if (section.renderAsGrid(singleMode)) {
-            val first = section.items.first()
-            val aspect = if (first.source.vertical || first.isVertical) Aspect.VERTICAL else first.aspect
-            val columns = searchGridColumns(availableWidth, isTv, aspect)
+            val sectionAspect = if (hongguo) Aspect.PORTRAIT else sectionGridAspect(section)
+            val columns = if (hongguo) {
+                hongguoColumns(availableWidth - gridInset * 2, isTv, list)
+            } else searchGridColumns(availableWidth, isTv, sectionAspect)
             val rows = section.items.chunked(columns)
             val qKey = searchQueueFeedKey(submission.query, secKey)
             itemsIndexed(rows, key = { rowIndex, row -> "sec-grid:$secKey:$rowIndex:${row.first().id}" }) { rowIndex, row ->
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = gridInset),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     row.forEachIndexed { colIndex, card ->
-                        val cardAspect = if (card.source.vertical || card.isVertical) Aspect.VERTICAL else card.aspect
                         val flatIndex = rowIndex * columns + colIndex
                         val focusKey = "search/$secKey/grid/${card.id}/$flatIndex"
                         MediaCardView(
                             card = card,
-                            aspect = cardAspect,
+                            aspect = sectionAspect,
                             width = null,
+                            compactRow = list,
                             modifier = Modifier.weight(1f),
                             onClick = { vm.openCard(card, section.items, qKey) },
+                            onLongClick = { vm.openCardMenu(card, focusKey, section.items, qKey) },
                             onFocused = {
                                 vm.onCardFocused(card, focusKey, section.items, qKey)
                                 if (isTv && section.nextCursor.isNotEmpty() && nearGridEnd(flatIndex, section.items.size, columns)) {
@@ -324,7 +343,7 @@ private fun LazyListScope.searchResultItems(
                     }
                 }
             }
-            if (section.nextCursor.isNotEmpty() || loadingMore) {
+            if (section.error.isEmpty() && (section.nextCursor.isNotEmpty() || loadingMore)) {
                 item(key = "sec-more:$secKey") {
                     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
                         if (loadingMore) {
@@ -338,6 +357,36 @@ private fun LazyListScope.searchResultItems(
         } else {
             item(key = "sec-row:$secKey") {
                 SearchHorizontalRow(vm, submission.query, section, loadingMore, isTv)
+            }
+        }
+        if (section.error.isNotEmpty()) {
+            item(key = "sec-err:$secKey") {
+                val verify = section.source == Mode.DOUYIN && section.errorCode == "need_companion"
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (verify && !isTv) "请在抖音网页完成验证，点「完成登录」后重试。" else section.error,
+                        style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (verify && !isTv) {
+                            PillButton("去抖音验证", { vm.startLogin(Mode.DOUYIN, preferWeb = true, searchQuery = submission.query) })
+                        } else if (verify) {
+                            PillButton("连接桌面伴侣", { vm.showPage(Page.COMPANION) })
+                        } else if (section.errorCode == "need_login") {
+                            PillButton("登录", { vm.startLogin(section.source, preferWeb = !isTv) })
+                        } else if (section.errorCode == NEED_LOCAL_T3) {
+                            PillButton("本机解析 T3", { vm.enableLocalT3(vm::retrySearch) })
+                        }
+                        if (loadingMore) {
+                            Text("正在加载更多…", color = TvColors.textDim)
+                        } else {
+                            PillButton("重试加载", {
+                                if (section.nextCursor.isEmpty() || section.errorCode == "cursor_expired") vm.retrySearch()
+                                else vm.loadMoreSearch(section, retry = true)
+                            })
+                        }
+                    }
+                }
             }
         }
     }
@@ -384,6 +433,7 @@ private fun SearchHorizontalRow(
                     card = card,
                     aspect = aspect,
                     onClick = { vm.openCard(card, section.items, qKey) },
+                    onLongClick = { vm.openCardMenu(card, focusKey, section.items, qKey) },
                     width = if (aspect == Aspect.LANDSCAPE) 160.dp else 104.dp,
                     onFocused = {
                         vm.onCardFocused(card, focusKey, section.items, qKey)
@@ -396,7 +446,7 @@ private fun SearchHorizontalRow(
                 )
             }
         }
-        if (section.nextCursor.isNotEmpty() || loadingMore) {
+        if (section.error.isEmpty() && (section.nextCursor.isNotEmpty() || loadingMore)) {
             item(key = "row-more:${section.sectionKey}") {
                 Box(Modifier.padding(top = 48.dp, end = 8.dp), contentAlignment = Alignment.Center) {
                     if (loadingMore) {
@@ -579,7 +629,7 @@ private fun TouchSearchPane(vm: AppViewModel) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (lockedInfo != null) {
+            if (lockedInfo != null && !LocalCompactTouch.current) {
                 PillButton("返回", { vm.exitModeSearch() }, leading = "‹")
             }
             BasicTextField(
@@ -613,6 +663,7 @@ private fun TouchSearchPane(vm: AppViewModel) {
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val listWidth = maxWidth
+            val gridInset = if (LocalCompactTouch.current) 0.dp else 4.dp
             val listState = rememberLazyListState()
             val submission = state.submission
             val ready = submission?.load?.valueOrNull
@@ -652,7 +703,7 @@ private fun TouchSearchPane(vm: AppViewModel) {
                 if (submission != null) when (val result = submission.load) {
                     Load.Loading -> item { StatusMessage("正在搜索「${submission.query}」…") }
                     is Load.Failed -> item { ErrorPane(vm, result.error, retry = vm::retrySearch) }
-                    is Load.Ready -> searchResultItems(vm, submission, result.value, listWidth, isTv = false)
+                    is Load.Ready -> searchResultItems(vm, submission, result.value, listWidth, isTv = false, gridInset = gridInset)
                 }
             }
         }
@@ -672,6 +723,10 @@ private fun SearchWords(title: String, words: List<String>, search: (String) -> 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HistoryPane(vm: AppViewModel) {
+    if (LocalCompactTouch.current) {
+        PhoneLibraryScreen(vm)
+        return
+    }
     val isTv = LocalIsTv.current
     Column(Modifier.fillMaxSize().padding(top = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -703,7 +758,7 @@ fun HistoryPane(vm: AppViewModel) {
                                     Aspect.LANDSCAPE,
                                     width = null,
                                     onClick = { vm.openCard(card) },
-                                    onLongClick = { vm.deleteHistory(card) },
+                                    onLongClick = { vm.openCardMenu(card, focusKey, h.value, null) },
                                     onFocused = { vm.onCardFocused(card, focusKey, h.value, null) },
                                     restoreFocus = vm.restoreFocusKey == focusKey || (i == 0 && vm.restoreFocusKey == FOCUS_FIRST),
                                     onRestored = { vm.restoreFocusKey = null },
@@ -723,8 +778,32 @@ private fun <T> cycle(options: List<T>, current: T): T = options[(options.indexO
 
 private fun pct(v: Float) = "${(v * 100).toInt()}%"
 
+private val biliAudioTiers = linkedMapOf(
+    "" to "最高（含杜比）",
+    "flac" to "无损（跳过杜比）",
+    "192k" to "高音质 192K",
+    "132k" to "标准 132K",
+    "64k" to "流畅 64K",
+)
+
+internal fun biliAudioTierLabel(tier: String) = biliAudioTiers[tier] ?: biliAudioTiers.getValue("")
+internal fun nextBiliAudioTier(tier: String) = cycle(biliAudioTiers.keys.toList(), tier)
+
 /** Settings.PreferredQuality's values (internal/core qualityRank), "" for 自动 (Douyin's 智能). */
 private val PREFERRED_QUALITIES = listOf("", "4K", "2K", "1080P", "720P", "540P")
+private val HONGGUO_RESOLUTIONS = listOf(0, 1080, 720, 540, 480, 360)
+
+/** Settings.YouTubeQuality's heights (internal/core youtubeQualities, the desktop's 固定画质), 0 for 自动. */
+internal val YOUTUBE_QUALITIES = listOf(0, 2160, 1440, 1080, 720, 480, 360, 240, 144)
+
+internal fun youtubeQualityLabel(height: Int): String = when (height) {
+    0 -> "自动"
+    2160 -> "4K（2160p）"
+    1440 -> "2K（1440p）"
+    else -> "${height}p"
+}
+
+internal fun nextYouTubeQuality(height: Int): Int = cycle(YOUTUBE_QUALITIES, height)
 
 internal enum class SettingsCategory(val title: String) {
     GENERAL("通用与播放"),
@@ -736,7 +815,7 @@ internal enum class SettingsCategory(val title: String) {
 internal data class PlatformSettingsVisibility(
     val showShortVideoQuality: Boolean,
     val showShortVideoSkipLive: Boolean,
-    val showDouyinPicks: Boolean,
+    val showDouyinOptions: Boolean,
     val showTikTokRegion: Boolean,
     val accountModes: List<Mode>,
 )
@@ -751,7 +830,7 @@ internal fun platformSettingsVisibility(
     return PlatformSettingsVisibility(
         showShortVideoQuality = shortVideoVisible,
         showShortVideoSkipLive = shortVideoVisible,
-        showDouyinPicks = douyinVisible,
+        showDouyinOptions = douyinVisible,
         showTikTokRegion = tiktokVisible,
         accountModes = accountSettingsModes(hiddenModes, modeInfos),
     )
@@ -783,10 +862,16 @@ internal fun nextDefaultMode(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SettingsPane(vm: AppViewModel) {
+    // Phones and tablets get the touch settings; only TV renders the pane below.
+    if (!LocalIsTv.current) {
+        PhoneSettingsScreen(vm)
+        return
+    }
     val s = vm.settings
     val hidden = vm.hiddenModes
     val isTv = LocalIsTv.current
     val category = vm.settingsCategory
+    var picksExpanded by rememberSaveable { mutableStateOf(false) }
     val tabRequesters = remember { SettingsCategory.entries.associateWith { FocusRequester() } }
     val selectedTabFocus = tabRequesters.getValue(category)
     fun set(t: (TvSettings) -> TvSettings) = vm.updateSettings(t)
@@ -841,7 +926,9 @@ fun SettingsPane(vm: AppViewModel) {
                         SettingsCategory.GENERAL -> generalSettingsItems(vm, s, hidden, isTv, ::set)
                         SettingsCategory.DANMAKU_SUBTITLE -> danmakuSubtitleSettingsItems(s, ::set)
                         SettingsCategory.PLATFORMS -> platformManagementItems(vm, s, hidden, ::set)
-                        SettingsCategory.PLATFORM_ACCOUNTS -> platformAccountSettingsItems(vm, s, hidden, isTv, ::set)
+                        SettingsCategory.PLATFORM_ACCOUNTS -> platformAccountSettingsItems(vm, s, hidden, isTv, ::set, picksExpanded) {
+                            picksExpanded = !picksExpanded
+                        }
                     }
                 }
             }
@@ -859,12 +946,32 @@ private fun LazyListScope.generalSettingsItems(
     val effectiveDefault = if (s.defaultMode in hidden) ModeGroup.visibleModes(hidden, vm.modes).firstOrNull() ?: s.defaultMode else s.defaultMode
     item { SettingsHeader("启动与播放") }
     item {
-        SettingRow("默认启动平台", vm.modeInfo(effectiveDefault).label) {
-            set { it.copy(defaultMode = nextDefaultMode(it.defaultMode, hidden, vm.modes)) }
+        // Keep the playback controls composed together as TV focus scrolls to the timer.
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SettingRow("默认启动平台", vm.modeInfo(effectiveDefault).label) {
+                set { it.copy(defaultMode = nextDefaultMode(it.defaultMode, hidden, vm.modes)) }
+            }
+            SettingRow("自动连播下一集", onOff(s.autoplayNext)) { set { it.copy(autoplayNext = !it.autoplayNext) } }
+            SettingRow("跳过片头片尾", onOff(s.skipIntroOutro)) { set { it.copy(skipIntroOutro = !it.skipIntroOutro) } }
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                androidx.compose.foundation.layout.FlowRow(
+                    maxItemsInEachRow = if (maxWidth >= 560.dp) 2 else 1,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        SettingRow("音量均衡", onOff(s.loudnessNorm)) { set { it.copy(loudnessNorm = !it.loudnessNorm) } }
+                    }
+                    Box(Modifier.weight(1f)) {
+                        val rates = dev.margbug.mydouyin.tv.player.PlaybackController
+                        SettingRow("默认播放倍速", "${rates.normalizeDefaultSpeed(s.defaultSpeed)}x") {
+                            set { it.copy(defaultSpeed = cycle(rates.SPEEDS, rates.normalizeDefaultSpeed(it.defaultSpeed))) }
+                        }
+                    }
+                }
+            }
         }
     }
-    item { SettingRow("自动连播下一集", onOff(s.autoplayNext)) { set { it.copy(autoplayNext = !it.autoplayNext) } } }
-    item { SettingRow("跳过片头片尾", onOff(s.skipIntroOutro)) { set { it.copy(skipIntroOutro = !it.skipIntroOutro) } } }
     item {
         SettingRow(
             label = "定时关闭",
@@ -880,17 +987,23 @@ private fun LazyListScope.generalSettingsItems(
             vm.cycleThemeMode()
         }
     }
+    item {
+        if (isTv) {
+            SettingRow("播放时间显示", vm.tvPlayerClockMode.label) { vm.cycleTvPlayerClockMode() }
+        } else {
+            SettingRow("屏幕方向", vm.touchOrientation.label) { vm.cycleTouchOrientation() }
+        }
+    }
     item { SettingRow("竖屏氛围光", if (s.oledPureBlack) "OLED 纯黑" else "柔光") { set { it.copy(oledPureBlack = !it.oledPureBlack) } } }
-    if (!isTv) {
-        item {
-            SettingRow("短视频画面缩放", s.shortVideoScale.label) {
-                set { it.copy(shortVideoScale = cycle(VideoScaleMode.entries, it.shortVideoScale)) }
-            }
+    item {
+        SettingRow("短视频画面缩放", s.shortVideoScale.label) {
+            set { it.copy(shortVideoScale = cycle(VideoScaleMode.entries, it.shortVideoScale)) }
         }
     }
     item { SettingsHeader("版本与更新") }
     item { SettingRow("当前版本", appVersionLine()) { vm.checkUpdate() } }
-    item { SettingRow("检查更新", updateLabel(vm.update)) { if (vm.update.release == null) vm.checkUpdate() } }
+    item { SettingRow("检查更新", updateLabel(vm.update)) { vm.checkUpdate() } }
+    item { SettingRow("诊断信息", "查看与复制") { vm.openDiagnostics() } }
     vm.update.release?.let { release -> item(key = "update-card") { UpdateCard(vm, vm.update, release) } }
 }
 
@@ -904,6 +1017,7 @@ private fun LazyListScope.danmakuSubtitleSettingsItems(
     item { SettingRow("字号", pct(s.danmakuFontScale)) { set { it.copy(danmakuFontScale = cycle(listOf(0.8f, 1f, 1.2f, 1.4f), it.danmakuFontScale)) } } }
     item { SettingRow("不透明度", pct(s.danmakuOpacity)) { set { it.copy(danmakuOpacity = cycle(listOf(0.5f, 0.7f, 0.85f, 1f), it.danmakuOpacity)) } } }
     item { SettingRow("显示区域", "顶部 ${pct(s.danmakuArea)}") { set { it.copy(danmakuArea = cycle(listOf(0.25f, 0.35f, 0.5f, 1f), it.danmakuArea)) } } }
+    item { SettingRow("最多行数", danmakuLinesLabel(s.danmakuLines)) { set { it.copy(danmakuLines = cycle(DANMAKU_LINES, it.danmakuLines)) } } }
     item { SettingsHeader("字幕") }
     item { SettingRow("字幕", onOff(s.subtitlesEnabled)) { set { it.copy(subtitlesEnabled = !it.subtitlesEnabled) } } }
     item { SettingRow("中英双语", onOff(s.subtitlesBilingual)) { set { it.copy(subtitlesBilingual = !it.subtitlesBilingual) } } }
@@ -950,9 +1064,11 @@ private fun LazyListScope.platformAccountSettingsItems(
     hidden: Set<Mode>,
     isTv: Boolean,
     set: ((TvSettings) -> TvSettings) -> Unit,
+    picksExpanded: Boolean,
+    togglePicks: () -> Unit,
 ) {
     val vis = platformSettingsVisibility(hidden, vm.modes)
-    if (vis.showShortVideoQuality || vis.showShortVideoSkipLive || vis.showDouyinPicks || vis.showTikTokRegion) {
+    if (vis.showShortVideoQuality || vis.showShortVideoSkipLive || vis.showDouyinOptions || vis.showTikTokRegion) {
         item { SettingsHeader(shortVideoSettingsHeader(hidden)) }
         if (vis.showShortVideoQuality) {
             item {
@@ -964,10 +1080,37 @@ private fun LazyListScope.platformAccountSettingsItems(
         if (vis.showShortVideoSkipLive) {
             item { SettingRow("刷视频时跳过直播", onOff(s.skipLive)) { set { it.copy(skipLive = !it.skipLive) } } }
         }
-        if (vis.showDouyinPicks) {
+        if (vis.showDouyinOptions) {
             item {
-                SettingRow("抖音「精选」栏目", onOff(!s.hideDouyinPicks)) {
-                    set { it.copy(hideDouyinPicks = !it.hideDouyinPicks) }
+                LaunchedEffect(Unit) { vm.loadDouyinChannelCatalog() }
+                SettingRow("抖音热搜榜", onOff(!s.hideDouyinHot)) {
+                    set { it.copy(hideDouyinHot = !it.hideDouyinHot) }
+                }
+            }
+            items(vm.douyinChannelCatalog, key = { "douyin-tab:${it.id}" }) { tab ->
+                SettingRow("抖音「${tab.title}」栏目", onOff(tab.id !in s.hiddenDouyinChannels)) {
+                    vm.toggleDouyinChannel(tab.id)
+                }
+            }
+            if (s.douyinPickTabs.isNotEmpty()) {
+                item {
+                    SettingRow(
+                        stringResource(R.string.pick_tabs_manage),
+                        stringResource(if (picksExpanded) R.string.pick_tabs_collapse else R.string.pick_tabs_expand),
+                        onClick = togglePicks,
+                    )
+                }
+                if (picksExpanded) {
+                    item {
+                        SettingRow(stringResource(R.string.pick_tabs_reset), "") {
+                            set { it.copy(hiddenDouyinPickTabs = emptyList()) }
+                        }
+                    }
+                    items(s.douyinPickTabs, key = { "douyin-pick:${it.value}" }) { tab ->
+                        SettingRow(tab.label, onOff(tab.pickId !in s.hiddenDouyinPickTabs)) {
+                            vm.toggleDouyinPickTab(tab.pickId)
+                        }
+                    }
                 }
             }
         }
@@ -978,6 +1121,32 @@ private fun LazyListScope.platformAccountSettingsItems(
                 }
             }
         }
+    }
+    if (Mode.HONGGUO !in hidden) {
+        item { SettingsHeader("红果短剧") }
+        item {
+            val label = if (s.hongguoResolution == 0) "自动" else "${s.hongguoResolution}p"
+            SettingRow("红果偏好分辨率", label) {
+                set { it.copy(hongguoResolution = cycle(HONGGUO_RESOLUTIONS, it.hongguoResolution)) }
+            }
+        }
+    }
+    if (Mode.BILI !in hidden) {
+        item { SettingsHeader("哔哩哔哩") }
+        item {
+            SettingRow("B 站默认最高音质", biliAudioTierLabel(s.biliAudioQuality)) {
+                set { it.copy(biliAudioQuality = nextBiliAudioTier(it.biliAudioQuality)) }
+            }
+        }
+    }
+    if (Mode.YOUTUBE !in hidden) {
+        item { SettingsHeader("YouTube") }
+        item {
+            SettingRow("YouTube 默认画质", youtubeQualityLabel(s.youtubeQuality)) {
+                set { it.copy(youtubeQuality = nextYouTubeQuality(it.youtubeQuality)) }
+            }
+        }
+        item { SettingRow("YouTube 浏览布局", if (vm.youtubeList) "单列列表" else "网格") { vm.toggleYouTubeLayout() } }
     }
     item { SettingsHeader("网络与代理") }
     item { SettingRow("海外代理（YouTube / TikTok）", s.proxyUrl.ifEmpty { "跟随系统" } + " · 用手机修改") { vm.openPhoneRemote() } }
@@ -990,6 +1159,7 @@ private fun LazyListScope.platformAccountSettingsItems(
             set { it.copy(tvboxUseProxy = !it.tvboxUseProxy) }
         }
     }
+    if (Mode.TVBOX !in hidden) item { LocalT3Setting(vm) }
     if (vis.accountModes.isNotEmpty()) {
         item { SettingsHeader("平台账号") }
         items(vis.accountModes, key = { "acct-${it.id}" }) { m -> // MyTV has no account
@@ -1184,6 +1354,10 @@ internal fun SettingRow(
 
 @Composable
 fun CompanionPane(vm: AppViewModel) {
+    if (!LocalIsTv.current) {
+        PhoneCompanionScreen(vm)
+        return
+    }
     val isTv = LocalIsTv.current
     val accent = LocalAccent.current
     val c = vm.companion
@@ -1343,6 +1517,11 @@ fun CompanionPane(vm: AppViewModel) {
                 }
             }
         }
+        SectionTitle("WebDAV 登录同步")
+        WebDavSyncSection(
+            vm,
+            WebDavColors(text = TvColors.text, dim = TvColors.textDim, faint = TvColors.textFaint, field = TvColors.ground, accent = accent),
+        ) { label, onClick -> PillButton(label, onClick) }
     }
 }
 

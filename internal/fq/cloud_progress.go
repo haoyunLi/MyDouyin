@@ -86,7 +86,9 @@ func normalizeCloudProgress(raw CloudProgress) (CloudProgress, bool) {
 		return CloudProgress{}, false
 	}
 	rate := raw.ProgressRate
-	if rate > 1 && rate <= 100 {
+	if rate > 100 && rate <= 10000 {
+		rate /= 10000
+	} else if rate > 1 && rate <= 100 {
 		rate /= 100
 	}
 	cp := CloudProgress{
@@ -507,6 +509,115 @@ func mapSlice(m map[string]any, key string) []map[string]any {
 		}
 	}
 	return out
+}
+
+// SyncBookProgress reads the mobile position even when the shelf just refreshed
+// history. The two sources can advance independently.
+func (s *Service) SyncBookProgress(ctx context.Context, bookID string, refreshHistory bool) error {
+	id, err := validateCloudBookID(bookID)
+	if err != nil {
+		return err
+	}
+	cookie, gen, ok := s.web.auth.activeSession()
+	if !ok {
+		return ErrSessionExpired
+	}
+	cp, bookErr := s.web.fetchBookProgress(ctx, id, cookie)
+	var entries []CloudProgress
+	if bookErr == nil {
+		entries = append(entries, cp)
+	}
+	if refreshHistory {
+		history, historyErr := s.web.fetchCloudProgress(ctx)
+		if historyErr != nil && bookErr != nil {
+			return historyErr
+		}
+		for _, h := range history {
+			if h.BookID == id {
+				entries = append(entries, h)
+			}
+		}
+	}
+	if _, current, ok := s.web.auth.activeSession(); !ok || current != gen {
+		return ErrSessionExpired
+	}
+	if len(entries) == 0 {
+		return bookErr
+	}
+	_, err = s.store.MergeCloudProgress(s.hydrateCloudProgress(entries))
+	return err
+}
+
+// The shelf has activity times even when it omits chapter IDs. Check the
+// most recently active book without making one request per shelf entry.
+func (s *Service) recentBookProgress(ctx context.Context, items []ShelfItem, known []CloudProgress) []CloudProgress {
+	var latest ShelfItem
+	for _, item := range items {
+		if item.UpdatedAt.After(latest.UpdatedAt) {
+			latest = item
+		}
+	}
+	if latest.BookID == "" || ctx.Err() != nil {
+		return nil
+	}
+	var readAt time.Time
+	for _, cp := range known {
+		if cp.BookID == latest.BookID {
+			readAt = cp.UpdatedAt
+			break
+		}
+	}
+	if it, ok := s.store.GetShelfItem(BuiltinSourceID, latest.BookID); ok && it.CloudProgress != nil && it.CloudProgress.UpdatedAt.After(readAt) {
+		readAt = it.CloudProgress.UpdatedAt
+	}
+	if !latest.UpdatedAt.After(readAt) || (readAt.IsZero() && !latest.UpdatedAt.After(latest.AddedAt)) {
+		return nil
+	}
+	cookie, gen, ok := s.web.auth.activeSession()
+	if !ok {
+		return nil
+	}
+	cp, err := s.web.fetchBookProgress(ctx, latest.BookID, cookie)
+	if _, current, ok := s.web.auth.activeSession(); err != nil || !ok || current != gen {
+		return nil
+	}
+	return []CloudProgress{cp}
+}
+
+func (w *webClient) fetchBookProgress(ctx context.Context, id, cookie string) (CloudProgress, error) {
+	endpoint := w.webBaseURL + "/api/reader/book/progress?book_id=" + id
+	resp, body, err := w.doCloudJSON(ctx, http.MethodGet, endpoint, cookie, nil)
+	if err != nil {
+		return CloudProgress{}, err
+	}
+	if resp.StatusCode != http.StatusOK || isCloudGatewayUnauth(resp) {
+		return CloudProgress{}, fmt.Errorf("fq: book progress HTTP %d", resp.StatusCode)
+	}
+	obj, err := decodeJSONObject(body)
+	if err != nil {
+		return CloudProgress{}, err
+	}
+	code, _ := rowInt64(obj, "code")
+	if code != 0 {
+		return CloudProgress{}, fmt.Errorf("fq: book progress code %d", code)
+	}
+	rows := mapSlice(obj, "data")
+	if row := mapObj(obj, "data"); row != nil {
+		if rowString(row, "book_id_str", "book_id", "series_id") == "" {
+			row["book_id"] = id
+		}
+		rows = []map[string]any{row}
+	}
+	for _, row := range rows {
+		// Unlike read_history, this endpoint reports even small values in ten-thousandths.
+		if rate, ok := rowFloat64(row, "read_progress"); ok {
+			row["read_progress"] = clampProgressRate(rate / 10000)
+		}
+		if cp, ok := parseCloudProgressRow(row); ok && cp.BookID == id && !cp.UpdatedAt.IsZero() {
+			return cp, nil
+		}
+	}
+	return CloudProgress{}, fmt.Errorf("fq: missing book progress")
 }
 
 func (w *webClient) fetchCloudProgress(ctx context.Context) ([]CloudProgress, error) {

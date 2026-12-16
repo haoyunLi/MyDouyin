@@ -8,6 +8,86 @@ import (
 	"testing"
 )
 
+func TestLoudnessNormDefaultsOnAndPersistsOptOut(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tv-settings.json")
+	if !openSettings(path).Get().LoudnessNorm {
+		t.Fatal("new installs should normalize loudness")
+	}
+	if err := os.WriteFile(path, []byte(`{"theme":"dark"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := openSettings(path)
+	if !store.Get().LoudnessNorm {
+		t.Fatal("upgrades should normalize loudness")
+	}
+	if _, _, err := store.Patch([]byte(`{"loudnessNorm":false}`)); err != nil {
+		t.Fatal(err)
+	}
+	if openSettings(path).Get().LoudnessNorm {
+		t.Fatal("explicit opt-out lost on restart")
+	}
+}
+
+func TestDefaultSpeedMigrationAndValidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tv-settings.json")
+	if got := openSettings(path).Get().DefaultSpeed; got != 1 {
+		t.Fatalf("new install speed = %v", got)
+	}
+	for _, raw := range []string{`{}`, `{"defaultSpeed":0}`, `{"defaultSpeed":1.75}`} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := openSettings(path).Get().DefaultSpeed; got != 1 {
+			t.Errorf("loaded %s with speed %v, want 1", raw, got)
+		}
+	}
+	store := openSettings(path)
+	for _, speed := range []float64{0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3} {
+		patch, err := json.Marshal(map[string]float64{"defaultSpeed": speed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.Patch(patch); err != nil {
+			t.Fatal(err)
+		}
+		if got := openSettings(path).Get().DefaultSpeed; got != speed {
+			t.Errorf("saved speed = %v, want %v", got, speed)
+		}
+	}
+	if _, _, err := store.Patch([]byte(`{"defaultSpeed":1.75}`)); err == nil || asError(err).Code != "bad_request" {
+		t.Errorf("unsupported speed error = %v", err)
+	}
+	if got := openSettings(path).Get().DefaultSpeed; got != 3 {
+		t.Errorf("invalid patch changed saved speed to %v", got)
+	}
+	if _, _, err := store.Patch([]byte(`{"defaultSpeed":0}`)); err != nil || openSettings(path).Get().DefaultSpeed != 1 {
+		t.Errorf("zero should reset speed to 1, err = %v", err)
+	}
+}
+
+func TestYouTubeQualityPersistsAndRejectsUnknownHeights(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tv-settings.json")
+	store := openSettings(path)
+	if got := store.Get().YouTubeQuality; got != 0 {
+		t.Fatalf("new install YouTube quality = %d, want 自动", got)
+	}
+	if _, _, err := store.Patch([]byte(`{"youtubeQuality":1440}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get().YouTubeQuality; got != 1440 {
+		t.Fatalf("saved YouTube quality = %d", got)
+	}
+	if _, _, err := store.Patch([]byte(`{"youtubeQuality":1000}`)); err == nil || asError(err).Code != "bad_request" {
+		t.Errorf("unknown height error = %v", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"youtubeQuality":999}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get().YouTubeQuality; got != 0 {
+		t.Errorf("damaged YouTube quality loaded as %d, want 自动", got)
+	}
+}
+
 func TestOpenSettingsLegacyAndFreshPopulateKnownModesWithoutHiding(t *testing.T) {
 	// Fresh install (no file on disk).
 	fresh := openSettings(filepath.Join(t.TempDir(), "tv-settings.json")).Get()
@@ -269,5 +349,34 @@ func TestShortVideoScaleDefaultsPersistenceAndValidation(t *testing.T) {
 	call(t, c, "GET", "/api/v1/settings", nil, &after)
 	if after.ShortVideoScale != VideoScaleStretchFill {
 		t.Fatalf("ShortVideoScale mutated after rejected patch: got %q, want %q", after.ShortVideoScale, VideoScaleStretchFill)
+	}
+}
+
+func TestPhonePlaybackSettingsDefaultsPersistenceAndValidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tv-settings.json")
+	if err := os.WriteFile(path, []byte(`{"theme":"dark"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get(); got.TapToPause != TapToPauseDouble || got.BackgroundPlayback {
+		t.Fatalf("legacy file: tapToPause=%q backgroundPlayback=%v, want double/false", got.TapToPause, got.BackgroundPlayback)
+	}
+	st := openSettings(path)
+	if _, _, err := st.Patch([]byte(`{"tapToPause":"single","backgroundPlayback":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get(); got.TapToPause != TapToPauseSingle || !got.BackgroundPlayback {
+		t.Fatalf("reloaded: tapToPause=%q backgroundPlayback=%v, want single/true", got.TapToPause, got.BackgroundPlayback)
+	}
+	if _, cur, err := st.Patch([]byte(`{"tapToPause":"triple"}`)); err == nil || cur.TapToPause != TapToPauseSingle {
+		t.Fatalf("unknown tapToPause: err=%v kept=%q", err, cur.TapToPause)
+	}
+	if _, cur, err := st.Patch([]byte(`{"tapToPause":""}`)); err != nil || cur.TapToPause != TapToPauseDouble {
+		t.Fatalf("empty tapToPause: err=%v got=%q, want double", err, cur.TapToPause)
+	}
+	if err := os.WriteFile(path, []byte(`{"tapToPause":"bogus"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get().TapToPause; got != TapToPauseDouble {
+		t.Fatalf("unknown persisted tapToPause = %q, want double", got)
 	}
 }

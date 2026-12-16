@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,7 @@ var (
 
 // dyAPI is the subset of *dy.Client used by feeds, personal center, search, live rooms, and follow writes.
 type dyAPI interface {
+	Feed() ([]dy.Video, error)
 	Picks(tab int) dy.Pager[dy.Video]
 	FollowFeed() dy.Pager[dy.Video]
 	FollowLive() ([]dy.Video, error)
@@ -40,6 +42,8 @@ type dyAPI interface {
 	Following(secUID string) dy.Pager[dy.User]
 	Liked(secUID string) dy.Pager[dy.Video]
 	Collected() dy.Pager[dy.Video]
+	CollectedMixes() dy.Pager[dy.CollectedMix]
+	MixVideos(string) dy.Pager[dy.Video]
 	WatchLater() dy.Pager[dy.Video]
 	MyPosts(secUID string) dy.Pager[dy.Video]
 	LiveRoom(ctx context.Context, webRID string) (dy.Video, error)
@@ -49,6 +53,8 @@ type dyAPI interface {
 	Profile(secUID string) (dy.User, error)
 	Posts(secUID string) dy.Pager[dy.Video]
 	SetFollowed(uid, secUID string, on bool) (int, error)
+	PublishComment(req dy.PublishCommentReq) (dy.Comment, error)
+	Chats() ([]dy.Chat, error)
 }
 
 type dyQRStage int
@@ -80,6 +86,8 @@ const (
 	dyQREmptyTimeout         = 20 * time.Second
 	dyFollowLiveTimeout      = 4 * time.Second
 	dyLiveFreshTTL           = 2 * time.Minute
+	dyDislikesFile           = "douyin-disliked.json"
+	maxDouyinDislikes        = 500
 )
 
 // dyMode is MyDouyin: dy's client, its writes through the broker's page
@@ -92,6 +100,8 @@ type dyMode struct {
 	qrEval    func(ctx context.Context, pageURL, js string) (WebResult, error)
 	pages     *cursorPages[dy.Video]
 	userPages *cursorPages[dy.User]
+	mixPages  *cursorPages[dy.CollectedMix]
+	mixes     *adaptCache[Detail]
 	notes     *cursorPages[dy.Comment]
 	videos    *videoCache
 	users     *userCache
@@ -99,9 +109,12 @@ type dyMode struct {
 	mu             sync.Mutex
 	account        string
 	selfSecUID     string
+	selfAvatar     string
 	cookieFileInfo os.FileInfo
 	cookieSignedIn bool
 	qr             dyQRSession
+	disliked       []string // newest first, replaced only after a successful write
+	dm             dyDMState
 
 	usersVerifyUntil atomic.Int64
 	liveVerifyUntil  atomic.Int64
@@ -115,11 +128,18 @@ func newDYMode(e *env) (adapter, error) {
 		return nil, ErrUpstream(fmt.Errorf("抖音初始化失败：%w", err))
 	}
 	c.SetWeb(e.Web("douyin"))
+	var disliked []string
+	if raw, err := os.ReadFile(filepath.Join(e.dataDir, dyDislikesFile)); err == nil && json.Unmarshal(raw, &disliked) != nil {
+		disliked = nil
+	}
 	return &dyMode{
+		disliked:  disliked[:min(len(disliked), maxDouyinDislikes)],
 		e:         e,
 		c:         c,
 		pages:     newCursorPages[dy.Video](),
 		userPages: newCursorPages[dy.User](),
+		mixPages:  newCursorPages[dy.CollectedMix](),
+		mixes:     newAdaptCache[Detail](8),
 		notes:     newCursorPages[dy.Comment](),
 		videos:    newVideoCache(),
 		users:     newUserCache(),
@@ -187,9 +207,15 @@ func (m *dyMode) Info(context.Context) ModeInfo {
 
 func dyErr(err error) error {
 	var ce *Error
+	var forbidden *dy.VideoForbiddenError
 	switch {
 	case err == nil || errors.As(err, &ce):
 		return err
+	case errors.As(err, &forbidden):
+		if forbidden.SignedIn {
+			return ErrNeedLogin("抖音拒绝了视频详情请求（403），登录可能已失效。请在设置中重新扫码登录或连接客厅伴侣")
+		}
+		return ErrUpstream(errors.New("抖音拒绝了视频详情请求（403）。请返回刷新推荐列表重试，或在设置中扫码登录抖音"))
 	case errors.Is(err, dy.ErrNeedLogin):
 		return ErrNeedLogin("抖音说没登录：请重新导入 Cookie，或用电脑端「客厅伴侣」同步登录")
 	case errors.Is(err, dy.ErrVerify):
@@ -208,22 +234,46 @@ var dyChannels = []ChannelTab{
 	{ID: "mine", Title: "我的", Kind: "mine"},
 }
 
-func (m *dyMode) Channels(context.Context) ([]ChannelTab, error) {
-	if m.e != nil && m.e.settings != nil && m.e.settings.Get().HideDouyinPicks {
-		out := make([]ChannelTab, 0, len(dyChannels)-1)
-		for _, ch := range dyChannels {
-			if ch.ID != "picks" {
-				out = append(out, ch)
-			}
+// dyHiddenChannels is hidden as dyChannels IDs, once each, in their order. It
+// fails on an ID dyChannels lacks or on hiding them all (#753).
+func dyHiddenChannels(hidden []string) ([]string, error) {
+	var out []string
+	for _, ch := range dyChannels {
+		if slices.Contains(hidden, ch.ID) {
+			out = append(out, ch.ID)
 		}
-		return out, nil
 	}
-	return append([]ChannelTab(nil), dyChannels...), nil
+	var err error
+	for _, id := range hidden {
+		if !slices.ContainsFunc(dyChannels, func(ch ChannelTab) bool { return ch.ID == id }) {
+			err = errBadRequest("未知抖音栏目：" + id)
+			break
+		}
+	}
+	if len(out) == len(dyChannels) {
+		out = out[1:]
+		if err == nil {
+			err = errBadRequest("至少保留一个抖音栏目")
+		}
+	}
+	return out, err
 }
 
-func dyPicksFilter() FilterGroup {
-	opts := make([]FilterOption, 0, len(dy.Tabs))
-	for _, t := range dy.Tabs {
+func (m *dyMode) settings() Settings {
+	if m.e == nil || m.e.settings == nil {
+		return defaultSettings
+	}
+	return m.e.settings.Get()
+}
+
+func (m *dyMode) Channels(context.Context) ([]ChannelTab, error) {
+	hidden := m.settings().HiddenDouyinChannels
+	return slices.DeleteFunc(slices.Clone(dyChannels), func(ch ChannelTab) bool { return slices.Contains(hidden, ch.ID) }), nil
+}
+
+func dyPicksFilter(tabs []dy.Tab) FilterGroup {
+	opts := make([]FilterOption, 0, len(tabs))
+	for _, t := range tabs {
 		v := ""
 		if t.ID != 0 {
 			v = strconv.Itoa(t.ID)
@@ -233,21 +283,12 @@ func dyPicksFilter() FilterGroup {
 	return FilterGroup{Key: "tab", Label: "分类", Options: opts}
 }
 
-func dyPicksTab(raw string) int {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "0" {
-		return 0
+func dyPicksTab(tabs []dy.Tab, raw string) int {
+	id, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err == nil && slices.ContainsFunc(tabs, func(tab dy.Tab) bool { return tab.ID == id }) {
+		return id
 	}
-	id, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0
-	}
-	for _, t := range dy.Tabs {
-		if t.ID == id {
-			return id
-		}
-	}
-	return 0
+	return tabs[0].ID
 }
 
 func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
@@ -274,11 +315,15 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	)
 	switch q.Channel {
 	case "", "recommend":
-		start = func() dy.Pager[dy.Video] { return m.c.Feed }
+		start = func() dy.Pager[dy.Video] { return m.api().Feed }
 	case "picks":
-		tabID := dyPicksTab(q.Filter.Get("tab"))
+		tabs := dy.VisibleTabs(m.settings().HiddenDouyinPickTabs)
+		tabID := dyPicksTab(tabs, q.Filter.Get("tab"))
 		pageKey = fmt.Sprintf("picks:%d", tabID)
-		filters = []FilterGroup{dyPicksFilter()}
+		if strings.HasPrefix(q.Cursor, "picks:") && !strings.HasPrefix(q.Cursor, pageKey+"#") {
+			q.Cursor = "" // A hidden category's pager cannot supply the fallback category.
+		}
+		filters = []FilterGroup{dyPicksFilter(tabs)}
 		start = func() dy.Pager[dy.Video] { return m.api().Picks(tabID) }
 	case "follow":
 		if !m.signedIn() {
@@ -306,8 +351,14 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 			vs[i].AuthorFollow = max(vs[i].AuthorFollow, 1)
 		}
 	}
-	skipLive := q.Channel != "live" && q.Channel != "follow" && q.Channel != "history" && m.e.settings.Get().SkipLive
-	items := shortCards(m.e, ModeDouyin, m.videos, vs, skipLive)
+	recommended := q.Channel == "" || q.Channel == "recommend" || q.Channel == "picks"
+	items := shortCards(m.e, ModeDouyin, m.videos, vs, recommended && m.e.settings.Get().SkipLive)
+	if recommended {
+		m.mu.Lock()
+		disliked := m.disliked
+		m.mu.Unlock()
+		items = slices.DeleteFunc(items, func(card MediaCard) bool { return slices.Contains(disliked, card.ID) })
+	}
 	if q.Channel == "picks" {
 		for i := range items {
 			items[i].Aspect = Aspect16x9
@@ -341,7 +392,9 @@ func dyMineFilter() FilterGroup {
 			{Value: "", Label: "关注的人"},
 			{Value: "likes", Label: "喜欢"},
 			{Value: "collect", Label: "收藏"},
+			{Value: "mix", Label: "合集"},
 			{Value: "watch_later", Label: "稍后再看"},
+			{Value: "public_posts", Label: "公开作品"},
 			{Value: "posts", Label: "我的作品"},
 		},
 	}
@@ -376,7 +429,13 @@ func (m *dyMode) selfSecUIDForFeed(ctx context.Context) (string, error) {
 		if m.account == "" && a.user.Name != "" {
 			m.account = a.user.Name
 		}
+		if m.selfAvatar == "" {
+			m.selfAvatar = a.user.Avatar
+		}
 		m.mu.Unlock()
+		if m.c != nil {
+			_ = m.keepCurrentLogin() // known now: whose it is, for the account list (#787)
+		}
 		return a.user.ID, nil
 	case <-ctx.Done():
 		return "", ctx.Err()
@@ -417,7 +476,17 @@ func (m *dyMode) mineFeed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		}
 		items := dyUserCards(m.e, m.videos, m.users, us, true)
 		return FeedPage{Items: items, Filters: filters, NextCursor: next, HasMore: next != ""}, nil
-	case "likes", "collect", "watch_later", "posts":
+	case "mix":
+		ms, next, err := m.mixPages.page(ctx, "mine:mix", q.Cursor, m.api().CollectedMixes)
+		if err != nil {
+			return FeedPage{}, dyErr(err)
+		}
+		items := make([]MediaCard, 0, len(ms))
+		for _, mix := range ms {
+			items = append(items, m.mixCard(mix))
+		}
+		return FeedPage{Items: items, Filters: filters, NextCursor: next, HasMore: next != ""}, nil
+	case "likes", "collect", "watch_later", "posts", "public_posts":
 		var start func() dy.Pager[dy.Video]
 		switch tab {
 		case "likes":
@@ -430,7 +499,7 @@ func (m *dyMode) mineFeed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 			start = m.api().Collected
 		case "watch_later":
 			start = m.api().WatchLater
-		case "posts":
+		case "posts", "public_posts":
 			secUID, err := m.selfSecUIDForFeed(ctx)
 			if err != nil {
 				return FeedPage{}, dyErr(err)
@@ -438,6 +507,15 @@ func (m *dyMode) mineFeed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 			start = func() dy.Pager[dy.Video] { return m.api().MyPosts(secUID) }
 		}
 		vs, next, err := m.pages.page(ctx, "mine:"+tab, q.Cursor, start)
+		if tab == "public_posts" {
+			for err == nil {
+				vs = slices.DeleteFunc(slices.Clone(vs), func(v dy.Video) bool { return !v.Public })
+				if len(vs) > 0 || next == "" {
+					break
+				}
+				vs, next, err = m.pages.page(ctx, "mine:"+tab, next, nil)
+			}
+		}
 		if err != nil {
 			if errors.Is(err, dy.ErrNeedLogin) {
 				m.clearSelfSecUID()
@@ -627,8 +705,15 @@ func (m *dyMode) SearchMulti(ctx context.Context, q, cursor string) ([]SearchSec
 	// verification on consecutive searches (#459, #575).
 	wasGeneralBlocked := m.generalVerifyBlocked()
 	videoCards, videoNext, videoErr := m.searchVideos(ctx, q, "", dySearchInitialMinVideos, 2)
-	if videoErr != nil && len(videoCards) == 0 && (errors.Is(videoErr, dy.ErrVerify) || errors.Is(videoErr, dy.ErrNeedLogin)) {
-		return nil, dyErr(videoErr)
+	if errors.Is(videoErr, dy.ErrVerify) || errors.Is(videoErr, dy.ErrNeedLogin) {
+		if len(videoCards) == 0 {
+			return nil, dyErr(videoErr)
+		}
+		failure := asError(dyErr(videoErr))
+		return []SearchSection{{
+			Source: ModeDouyin, Kind: "video", Label: "视频", Items: videoCards, NextCursor: videoNext,
+			Error: failure.Message, ErrorCode: failure.Code,
+		}}, nil
 	}
 	trippedGeneralVerify := !wasGeneralBlocked && m.generalVerifyBlocked()
 
@@ -763,6 +848,9 @@ func (m *dyMode) collectVideoPages(ctx context.Context, key, cursor string, star
 		vs, next, err := m.pages.page(ctx, key, cur, start)
 		if err != nil {
 			if len(out) > 0 {
+				if errors.Is(err, dy.ErrVerify) || errors.Is(err, dy.ErrNeedLogin) {
+					return out, cur, err
+				}
 				return out, cur, nil
 			}
 			return nil, "", err
@@ -848,6 +936,9 @@ func (m *dyMode) authorFeed(ctx context.Context, secUID, cursor string) (FeedPag
 func (m *dyMode) Suggest(_ context.Context, q string) ([]string, error) { return m.c.Suggest(q) }
 
 func (m *dyMode) Hot(context.Context) ([]string, error) {
+	if m.settings().HideDouyinHot {
+		return nil, nil
+	}
 	hs, err := m.c.HotSearch()
 	if err != nil {
 		return nil, err
@@ -929,24 +1020,175 @@ func (m *dyMode) refreshLiveRoom(ctx context.Context, prev dy.Video, rid, reqID 
 	return fresh, nil
 }
 
+func (m *dyMode) mixCard(mix dy.CollectedMix) MediaCard {
+	badge := "合集"
+	if mix.Updated > 0 && mix.Updated != mix.Total {
+		badge += fmt.Sprintf(" · 更新至%d集", mix.Updated)
+	} else if mix.Total > 0 {
+		badge += fmt.Sprintf(" · 共%d集", mix.Total)
+	}
+	return MediaCard{Source: ModeDouyin, ID: "mix:" + mix.ID, Title: mix.Name, Author: mix.Author, AuthorID: mix.AuthorID,
+		Cover: m.e.ImageURL(ModeDouyin, mix.Cover), CoverFormat: "auto", Aspect: Aspect9x16, Badge: badge,
+		TotalEpisodes: max(mix.Total, mix.Updated), Extra: map[string]any{}}
+}
+
+func (m *dyMode) mixDetail(ctx context.Context, id string) (Detail, error) {
+	if id == "" {
+		return Detail{}, errBadRequest("缺少合集 ID")
+	}
+	if d, ok := m.mixes.get(id); ok {
+		return d, nil
+	}
+	next := m.api().MixVideos(id)
+	var card MediaCard
+	var eps []Episode
+	seen := map[string]bool{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return Detail{}, err
+		}
+		vs, err := next()
+		if err != nil {
+			return Detail{}, dyErr(err)
+		}
+		if len(vs) == 0 {
+			break
+		}
+		for _, v := range vs {
+			if v.ID == "" || seen[v.ID] {
+				continue
+			}
+			seen[v.ID] = true
+			if len(eps) == 0 {
+				card = m.mixCard(dy.CollectedMix{
+					Mix:    dy.Mix{ID: id, Name: adaptFirst(v.Mix.Name, v.Desc), Updated: v.Mix.Updated},
+					Author: v.Author, AuthorID: v.AuthorID, Cover: v.Cover,
+				})
+			}
+			m.videos.put(v.ID, v)
+			ref, _ := strconv.ParseInt(v.ID, 10, 64)
+			number := cmp.Or(v.Mix.Episode, len(eps)+1)
+			eps = append(eps, Episode{
+				Index: number, ID: v.ID, Ref: ref, Title: fmt.Sprintf("第%d集", number),
+				DurationSec: int(v.Duration.Seconds()), Extra: map[string]any{},
+			})
+		}
+	}
+	if len(eps) == 0 {
+		return Detail{}, errNotFound("合集内没有可播放的视频")
+	}
+	// The player indexes the available episodes from zero, even when a number is missing.
+	slices.SortStableFunc(eps, func(a, b Episode) int { return cmp.Compare(a.Index, b.Index) })
+	for i := range eps {
+		eps[i].Index = i
+	}
+	d := collectionDetail(card, eps)
+	m.mixes.put(id, d)
+	return d, nil
+}
+
 func (m *dyMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
+	if id, ok := strings.CutPrefix(q.ID, "mix:"); ok {
+		return m.mixDetail(ctx, id)
+	}
 	v, err := m.video(ctx, q.ID)
 	if err != nil {
 		return Detail{}, dyErr(err)
 	}
+	if v.Mix.ID != "" {
+		if d, err := m.mixDetail(ctx, v.Mix.ID); err == nil {
+			for _, ep := range d.Routes[0].Episodes {
+				if ep.ID == v.ID {
+					d.ResumeEpisodeIndex = ep.Index
+					return d, nil
+				}
+			}
+		}
+	}
 	return shortDetail(m.e, ModeDouyin, v, m.signedIn()), nil
+}
+
+// readErr is dyErr, except that a read Douyin held back for its
+// verification, asked by this device's own page, can be passed here: the
+// app shows the verification and retries (#761). Pointing the user at a
+// desktop or the official app left them nowhere to pass it.
+func (m *dyMode) readErr(err error) error {
+	if ve, ok := errors.AsType[*dy.VerifyError](err); ok && m.e.dyPageHere() {
+		return &Error{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "need_verify",
+			Message: "抖音要求先完成验证：在本机打开抖音页面完成验证后会自动重试，也可以在配对的电脑上打开 MyDouyin 刷一下抖音再试",
+			Action:  ActionCompanion,
+			Verify:  &VerifyChallenge{PageURL: dy.LoginURL, ProbeURL: ve.URL},
+		}
+	}
+	return dyErr(err)
+}
+
+// Verified is told the user passed Douyin's verification in the app's
+// page: its cookies are kept, and reads go through the page for a while,
+// as Douyin keeps holding back the client's own right after (#761).
+func (m *dyMode) Verified(context.Context) error {
+	if m.c != nil {
+		m.c.SyncCookies()
+		m.c.KeepReplyPage()
+	}
+	return nil
 }
 
 func (m *dyMode) Comments(ctx context.Context, id, cursor string) (CommentPage, error) {
 	cs, next, err := m.notes.page(ctx, "comments:"+id, cursor, func() dy.Pager[dy.Comment] { return m.c.Comments(id) })
 	if err != nil {
-		return CommentPage{}, dyErr(err)
+		return CommentPage{}, m.readErr(err)
+	}
+	out := shortComments(m.e, ModeDouyin, cs, next)
+	out.CanPost = true
+	if v, ok := m.videos.get(id); ok && v.Comments > 0 {
+		out.Total = int64(v.Comments)
+	}
+	return out, nil
+}
+
+func (m *dyMode) CommentReplies(ctx context.Context, id, replyID, cursor string) (CommentPage, error) {
+	cs, next, err := m.notes.page(ctx, "replies:"+id+":"+replyID, cursor, func() dy.Pager[dy.Comment] { return m.c.Replies(id, replyID) })
+	if err != nil {
+		return CommentPage{}, m.readErr(err)
 	}
 	return shortComments(m.e, ModeDouyin, cs, next), nil
 }
 
+func (m *dyMode) PostComment(_ context.Context, req CommentPostRequest) (Comment, error) {
+	if !m.signedIn() {
+		return Comment{}, ErrNeedLogin("登录抖音后才能发表评论")
+	}
+	c, err := m.api().PublishComment(dy.PublishCommentReq{VideoID: req.ID, Text: req.Text, ReplyID: req.ReplyID, ReplyToReplyID: req.ReplyToReplyID})
+	if err != nil {
+		return Comment{}, dyErr(err)
+	}
+	return shortComment(m.e, ModeDouyin, c), nil
+}
+
 func (m *dyMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (PlaySession, error) {
-	v, refreshed, err := m.lookupVideo(ctx, req.ID)
+	videoID := req.ID
+	var collection Detail
+	var ep Episode
+	mixID, mix := strings.CutPrefix(req.ID, "mix:")
+	if !mix {
+		mixID, mix = strings.CutPrefix(req.RouteID, "mix:")
+		if mix && req.EpisodeID == "" {
+			req.EpisodeID = req.ID
+		}
+	}
+	if mix {
+		var err error
+		collection, err = m.mixDetail(ctx, mixID)
+		if err != nil {
+			return PlaySession{}, err
+		}
+		ep = collectionEpisode(collection, req)
+		videoID = ep.ID
+	}
+	v, refreshed, err := m.lookupVideo(ctx, videoID)
 	if err != nil {
 		return PlaySession{}, dyErr(err)
 	}
@@ -1010,6 +1252,13 @@ func (m *dyMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 	if err := playVOD(ctx, scope, &s, v, req.Quality, m.e.settings.Get().PreferredQuality, media.StreamOptions{Headers: dyVideoHeaders}); err != nil {
 		return PlaySession{}, dyErr(err)
 	}
+	if mix {
+		setCollection(&s, collection, ep)
+	} else if v.Mix.ID != "" {
+		// Let short-feed viewers opt in without fetching an entire series on every swipe.
+		s.Routes = []RouteRef{{ID: "mix:" + v.Mix.ID, Name: adaptFirst(v.Mix.Name, "合集")}}
+	}
+	resumeShort(m.e, ModeDouyin, &s)
 	s.Danmaku = DanmakuInfo{Supported: true, Mode: "vod", Endpoint: "/api/v1/danmaku?source=douyin&id=" + v.ID}
 	return s, nil
 }
@@ -1085,7 +1334,11 @@ func (m *dyMode) LiveDanmaku(ctx context.Context, roomID string, connected func(
 		}
 		for _, msg := range msgs {
 			if msg.GiftCount == 0 && strings.TrimSpace(msg.Text) != "" {
-				send(DanmakuItem{Text: msg.Text, Color: "#FFFFFF", Mode: 1, Size: 25})
+				badge := ""
+				if len(msg.Badges) > 0 {
+					badge = msg.Badges[0].Label
+				}
+				send(DanmakuItem{Text: msg.Text, Color: "#FFFFFF", Mode: 1, Size: 25, User: msg.User, Badge: badge})
 			}
 		}
 		select {
@@ -1096,7 +1349,36 @@ func (m *dyMode) LiveDanmaku(ctx context.Context, roomID string, connected func(
 	return nil
 }
 
+func (m *dyMode) dislike(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := append([]string{id}, m.disliked...)
+	if i := slices.Index(m.disliked, id); i >= 0 {
+		ids = slices.Delete(ids, i+1, i+2)
+	}
+	ids = ids[:min(len(ids), maxDouyinDislikes)]
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(filepath.Join(m.e.dataDir, dyDislikesFile), raw); err != nil {
+		return err
+	}
+	m.disliked = ids
+	return nil
+}
+
 func (m *dyMode) Interact(_ context.Context, in Interaction) (PlayActions, error) {
+	if in.Action == "dislike" {
+		if in.ID == "" {
+			return PlayActions{}, errBadRequest("缺少视频 ID")
+		}
+		if err := m.dislike(in.ID); err != nil {
+			return PlayActions{}, ErrUpstream(fmt.Errorf("保存不感兴趣失败：%w", err))
+		}
+		v, _ := m.videos.get(in.ID)
+		return shortActions(v, m.signedIn()), nil
+	}
 	if !m.signedIn() {
 		return PlayActions{}, ErrNeedLogin("登录抖音后才能点赞、收藏、关注")
 	}
@@ -1150,7 +1432,11 @@ func (m *dyMode) Report(_ context.Context, r ProgressReport) error {
 	if !m.signedIn() || strings.HasPrefix(r.ID, "live:") {
 		return nil
 	}
-	v, ok := m.videos.get(r.ID)
+	id := r.ID
+	if strings.HasPrefix(id, "mix:") {
+		id = adaptID(r.Ref)
+	}
+	v, ok := m.videos.get(id)
 	if !ok {
 		return nil
 	}
@@ -1161,7 +1447,7 @@ func (m *dyMode) Auth(context.Context) AuthState {
 	m.mu.Lock()
 	acc := m.account
 	m.mu.Unlock()
-	return AuthState{SignedIn: m.signedIn(), Account: acc, CanQR: m.e.bridge != nil && m.e.bridge.Connected(), CanImport: true}
+	return AuthState{SignedIn: m.signedIn(), Account: acc, CanQR: m.e.bridge != nil && m.e.bridge.Connected(), CanImport: true, MultiAccount: true}
 }
 
 func (m *dyMode) evalQR(ctx context.Context, pageURL, js string) (WebResult, error) {
@@ -1442,10 +1728,14 @@ func (m *dyMode) confirmWebCookies(ctx context.Context, id string) (QRPoll, bool
 	}
 	cs := make([]dy.Cookie, 0, len(confirmed.Cookies))
 	for _, c := range confirmed.Cookies {
-		cs = append(cs, dy.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path})
+		c.LocalWeb = c.Name == "sessionid"
+		cs = append(cs, c)
 	}
 	if !dy.LoggedIn(cs) {
 		return QRPoll{Status: QRWaiting, Message: "正在同步抖音主站登录态…"}, true
+	}
+	if m.c != nil {
+		_ = m.keepCurrentLogin() // a second login adds an account (#787)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1457,7 +1747,7 @@ func (m *dyMode) confirmWebCookies(ctx context.Context, id string) (QRPoll, bool
 			return QRPoll{Status: QRFailed, Message: "无法保存抖音登录态：" + err.Error()}, true
 		}
 	}
-	m.qr, m.account, m.selfSecUID = dyQRSession{}, "", ""
+	m.qr, m.account, m.selfSecUID, m.selfAvatar = dyQRSession{}, "", "", ""
 	m.resetAuxVerify()
 	return QRPoll{Status: QRConfirmed, Message: "抖音登录成功"}, true
 }
@@ -1472,6 +1762,19 @@ func isAllowedDouyinRedirect(raw string) bool {
 		host == "bytedance.com" || strings.HasSuffix(host, ".bytedance.com")
 }
 
+// The shared text parser assigns its own default domain to every pasted
+// pair. Older Douyin profiles also contain this exact header export shape.
+func fixDouyinHeaderDomain(cs []dy.Cookie) {
+	for _, ck := range cs {
+		if ck.Domain != ".tiktok.com" || !ck.Secure || ck.Expires <= 0 {
+			return
+		}
+	}
+	for i := range cs {
+		cs[i].Domain = ".douyin.com"
+	}
+}
+
 // ImportAuth takes cookies.json as the desktop keeps it (a JSON array of
 // cookies), or what a browser exports.
 func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
@@ -1481,6 +1784,7 @@ func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 		if cs, err = tiktok.ParseImportedCookies(string(raw)); err != nil {
 			return AuthState{}, errBadRequest("Cookie 格式不对：" + err.Error())
 		}
+		fixDouyinHeaderDomain(cs)
 	}
 	if !dy.LoggedIn(cs) {
 		return AuthState{}, errBadRequest("这份 Cookie 里没有 sessionid，不是登录后的抖音 Cookie")
@@ -1488,26 +1792,44 @@ func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 	if ok, err := m.c.CheckLogin(cs); err == nil && !ok {
 		return AuthState{}, ErrNeedLogin("这份抖音 Cookie 已失效，请重新登录后再导出")
 	}
+	if dy.SessionOf(cs) != dy.SessionOf(m.c.CurrentCookies()) {
+		if err := m.keepCurrentLogin(); err != nil { // a second login adds an account (#787)
+			return AuthState{}, err
+		}
+	}
 	if err := m.c.SaveCookies(cs); err != nil {
 		return AuthState{}, err
 	}
-	acc, secUID := "", ""
+	var self dy.User
 	if u, err := m.c.Self(); err == nil {
-		acc = u.Name
-		secUID = u.ID
+		self = u
 	}
 	m.mu.Lock()
-	m.account = acc
-	m.selfSecUID = secUID
+	m.account, m.selfSecUID, m.selfAvatar = self.Name, self.ID, self.Avatar
 	m.mu.Unlock()
+	if self.ID != "" {
+		_ = m.keepCurrentLogin() // a login made here is an account to switch back to (#787)
+	}
 	m.resetAuxVerify()
-	return AuthState{SignedIn: true, Account: acc, CanImport: true}, nil
+	return AuthState{SignedIn: true, Account: self.Name, CanImport: true}, nil
 }
 
+// Logout signs the account in use out and forgets it; the first other
+// account kept, if any, takes its place, as on the desktop (#787).
 func (m *dyMode) Logout(context.Context) error {
+	list, active := m.logins()
+	if active >= 0 {
+		list = slices.Delete(list, active, active+1)
+		if err := m.c.SaveLogins(list); err != nil {
+			return err
+		}
+	}
+	if len(list) > 0 {
+		return m.useLogin(list[0])
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.account, m.selfSecUID, m.qr = "", "", dyQRSession{}
+	m.account, m.selfSecUID, m.selfAvatar, m.qr = "", "", "", dyQRSession{}
+	m.mu.Unlock()
 	m.resetAuxVerify()
 	return m.c.Logout()
 }
@@ -1525,16 +1847,24 @@ func (m *dyMode) Recent(context.Context) ([]hub.Item, error) {
 
 func (m *dyMode) Trim() {
 	m.pages.clear()
+	if m.mixPages != nil {
+		m.mixPages.clear()
+		m.mixes.clear()
+	}
 	if m.userPages != nil {
 		m.userPages.clear()
 	}
 	m.notes.clear()
-	m.videos.clear()
+	// Visible cards still need their stream URLs after the TV drops idle pages.
+	m.videos.trim(128)
 	m.users.clear()
 }
 
 func (m *dyMode) Close() {
 	m.pages.pending.Wait()
+	if m.mixPages != nil {
+		m.mixPages.pending.Wait()
+	}
 	if m.userPages != nil {
 		m.userPages.pending.Wait()
 	}
@@ -1633,8 +1963,9 @@ func (p *cursorPages[T]) clear() {
 // videoCache keeps the videos lists brought, by card id, so playing one
 // needs no second read.
 type videoCache struct {
-	mu sync.Mutex
-	m  map[string]dy.Video
+	mu     sync.Mutex
+	m      map[string]dy.Video
+	recent []string // oldest first
 }
 
 const keepVideos = 400
@@ -1645,23 +1976,43 @@ func (c *videoCache) get(id string) (dy.Video, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v, ok := c.m[id]
+	if ok {
+		c.touch(id)
+	}
 	return v, ok
+}
+
+func (c *videoCache) touch(id string) {
+	if i := slices.Index(c.recent, id); i >= 0 {
+		c.recent = slices.Delete(c.recent, i, i+1)
+	}
+	c.recent = append(c.recent, id)
 }
 
 func (c *videoCache) put(id string, v dy.Video) {
 	c.mu.Lock()
-	if len(c.m) >= keepVideos {
-		clear(c.m)
-	}
+	defer c.mu.Unlock()
 	c.m[id] = v
+	c.touch(id)
+	c.trimLocked(keepVideos)
+}
+
+func (c *videoCache) trimLocked(keep int) {
+	if n := len(c.recent) - keep; n > 0 {
+		for _, id := range c.recent[:n] {
+			delete(c.m, id)
+		}
+		c.recent = slices.Delete(c.recent, 0, n)
+	}
+}
+
+func (c *videoCache) trim(keep int) {
+	c.mu.Lock()
+	c.trimLocked(keep)
 	c.mu.Unlock()
 }
 
-func (c *videoCache) clear() {
-	c.mu.Lock()
-	clear(c.m)
-	c.mu.Unlock()
-}
+func (c *videoCache) clear() { c.trim(0) }
 
 type userCache struct {
 	mu sync.Mutex
@@ -1730,19 +2081,8 @@ func dyUserCards(e *env, videos *videoCache, users *userCache, us []dy.User, sig
 
 func dyUserCard(e *env, videos *videoCache, users *userCache, u dy.User, signedIn bool) MediaCard {
 	users.put(u)
-	extra := map[string]any{
-		"kind":      "user",
-		"uid":       u.UID,
-		"handle":    u.Handle,
-		"place":     u.Place,
-		"signature": u.Signature,
-		"followers": u.Followers,
-		"following": u.Following,
-		"liked":     u.Liked,
-		"works":     u.Works,
-		"followed":  u.FollowStatus > 0,
-		"canFollow": signedIn && (u.UID != "" || u.ID != ""),
-	}
+	extra := creatorExtra(u.FollowStatus > 0, signedIn && (u.UID != "" || u.ID != ""), u.Signature, u.Followers, int64(u.Liked), int64(u.Works))
+	extra["uid"], extra["handle"], extra["place"], extra["following"] = u.UID, u.Handle, u.Place, u.Following
 	badge := ""
 	if u.Live != nil {
 		if rid := cardID(*u.Live); rid != "" && rid != "live:" {
@@ -1830,6 +2170,21 @@ func shortCards(e *env, mode Mode, cache *videoCache, vs []dy.Video, skipLive bo
 
 func shortCard(e *env, mode Mode, v dy.Video) MediaCard {
 	extra := map[string]any{"likes": v.Likes, "comments": v.Comments}
+	if v.Collects > 0 {
+		extra["collects"] = v.Collects
+	}
+	if v.Shares > 0 {
+		extra["shares"] = v.Shares
+	}
+	if v.Pinned {
+		extra["pinned"] = true
+	}
+	if !v.Created.IsZero() {
+		extra["pubTime"] = v.Created.Format("2006-01-02")
+	}
+	if v.CommentSearch.Word != "" {
+		extra["commentSearch"] = v.CommentSearch.Word
+	}
 	if v.Avatar != "" {
 		extra["authorAvatar"] = e.ImageURL(mode, v.Avatar)
 	}
@@ -1846,6 +2201,8 @@ func shortCard(e *env, mode Mode, v dy.Video) MediaCard {
 		c.IsLive, c.Badge, c.Subtitle = true, "直播", joinNonEmpty(" ", v.Live.Viewers, "在看")
 		if v.Live.Viewers == "" {
 			c.Subtitle = ""
+		} else {
+			extra["viewCount"] = v.Live.Viewers
 		}
 	} else if v.Duration > 0 {
 		c.Badge = fmt.Sprintf("%d:%02d", int(v.Duration.Minutes()), int(v.Duration.Seconds())%60)
@@ -1858,7 +2215,7 @@ func shortActions(v dy.Video, signed bool) PlayActions {
 	return PlayActions{
 		CanLike: signed && !live, Liked: v.Liked, CanCollect: signed && !live, Collected: v.Saved,
 		CanFollow: signed && (v.AuthorID != "" || v.AuthorUID != ""), Followed: v.AuthorFollow > 0,
-		LikeCount: int64(v.Likes), CommentCount: int64(v.Comments),
+		LikeCount: int64(v.Likes), FavoriteCount: int64(v.Collects), ShareCount: int64(v.Shares), CommentCount: int64(v.Comments),
 	}
 }
 
@@ -1876,21 +2233,46 @@ func shortDetail(e *env, mode Mode, v dy.Video, signed bool) Detail {
 func shortComments(e *env, mode Mode, cs []dy.Comment, next string) CommentPage {
 	out := CommentPage{Items: make([]Comment, 0, len(cs)), NextCursor: next, HasMore: next != ""}
 	for _, c := range cs {
-		when := ""
-		if !c.Time.IsZero() {
-			when = c.Time.Format("01-02")
-		}
-		out.Items = append(out.Items, Comment{
-			ID: c.ID, Author: c.Author, Avatar: e.ImageURL(mode, c.Avatar), Text: c.Text,
-			TimeText: joinNonEmpty(" · ", when, c.Place), LikeCount: int64(c.Likes), ReplyCount: int64(c.Replies),
-		})
+		out.Items = append(out.Items, shortComment(e, mode, c))
 	}
 	return out
 }
 
+func shortComment(e *env, mode Mode, c dy.Comment) Comment {
+	when := ""
+	if !c.Time.IsZero() {
+		when = c.Time.Format("2006-01-02 15:04")
+	}
+	var images []string
+	for _, pic := range c.Pics {
+		if raw := pic.Full(); raw != "" {
+			images = append(images, e.ImageURL(mode, raw))
+		}
+	}
+	return Comment{
+		ID: c.ID, Author: c.Author, Avatar: e.ImageURL(mode, c.Avatar), Text: c.Text, Images: images,
+		TimeText: when, Location: c.Place, ReplyTo: c.ReplyTo, LikeCount: int64(c.Likes), ReplyCount: int64(c.Replies),
+	}
+}
+
+// resumeShort has a short video go on where the hub says it stopped: the
+// sites keep no position, so one swiped back to or opened again from 观看历史
+// would start over (#783). A 合集 resumes only the episode it stopped in.
+func resumeShort(e *env, mode Mode, s *PlaySession) {
+	it, ok := e.hub.Get(hubSource(mode), s.ID)
+	if !ok || len(s.Episodes) > 0 && it.Episode != s.CurrentEpisodeIndex+1 {
+		return
+	}
+	s.ResumePositionSec = int(it.ResumeAt().Seconds())
+}
+
 func shortSession(e *env, mode Mode, v dy.Video, signed bool) PlaySession {
+	subtitle := ""
+	if v.Live != nil && v.Live.Viewers != "" {
+		subtitle = joinNonEmpty(" ", v.Live.Viewers, "在看")
+	}
 	s := PlaySession{
-		ID: cardID(v), Title: v.Desc, Author: v.Author, AuthorID: v.AuthorID, AuthorAvatar: e.ImageURL(mode, v.Avatar),
+		ID: cardID(v), Title: v.Desc, Subtitle: subtitle, Author: v.Author, AuthorID: v.AuthorID, AuthorAvatar: e.ImageURL(mode, v.Avatar),
 		Cover:  e.ImageURL(mode, firstNonEmptyString(v.Poster, v.Cover)),
 		IsLive: v.Live != nil, IsVertical: v.W == 0 || v.H >= v.W, DurationSec: int(v.Duration.Seconds()),
 		Actions: shortActions(v, signed), Qualities: []Quality{}, Routes: []RouteRef{}, Episodes: []Episode{},
@@ -1962,6 +2344,7 @@ func playVOD(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video, 
 		return ErrUnsupported("这个作品没有可播放的视频")
 	}
 	opts.Loudness = v.Loudness
+	s.setVolumeGain(v.Loudness)
 	if len(backups) > 0 {
 		opts.FallbackSources = backups
 	}

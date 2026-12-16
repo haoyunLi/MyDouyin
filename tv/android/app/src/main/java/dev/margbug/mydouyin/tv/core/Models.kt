@@ -3,6 +3,8 @@ package dev.margbug.mydouyin.tv.core
 import androidx.annotation.DrawableRes
 import dev.margbug.mydouyin.tv.R
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -181,7 +183,11 @@ data class MediaCard(
     /** RFC 3339 or absent: the core reads it as Go `*time.Time`, which rejects "". */
     val watchedAt: String? = null,
     val extra: JsonObject = EmptyExtra,
-)
+) {
+    val isCollection: Boolean get() =
+        (source == Mode.DOUYIN && id.startsWith("mix:")) ||
+            (source == Mode.BILI && (id.startsWith("ugc_season:") || id.startsWith("fav_folder:")))
+}
 
 @Serializable
 enum class ChannelKind {
@@ -194,14 +200,62 @@ enum class ChannelKind {
     @SerialName("disk") DISK,
 }
 
+/** A 抖音私信 conversation as its list shows it (#703); [lastAt] is Unix ms. */
+@Serializable
+data class DmConversation(
+    val id: String,
+    val name: String = "",
+    val avatar: String = "",
+    val group: Boolean = false,
+    val lastText: String = "",
+    val lastAt: Long = 0,
+    val unread: Int = 0,
+)
+
+@Serializable
+enum class DmKind {
+    @SerialName("text") TEXT,
+    @SerialName("tip") TIP,
+    @SerialName("sticker") STICKER,
+    @SerialName("share") SHARE,
+    @SerialName("picture") PICTURE,
+}
+
+/** One 私信: [image] a sticker's, [share] the work a share opens (#703). */
+@Serializable
+data class DmMessage(
+    val kind: DmKind = DmKind.TEXT,
+    val mine: Boolean = false,
+    val sender: String = "",
+    val senderAvatar: String = "",
+    val text: String = "",
+    val image: String = "",
+    val share: MediaCard? = null,
+    val at: Long = 0,
+)
+
+@Serializable
+data class DmInbox(val conversations: List<DmConversation> = emptyList())
+
+/** A conversation's messages, oldest first. */
+@Serializable
+data class DmThread(val conversation: DmConversation, val messages: List<DmMessage> = emptyList())
+
 @Serializable
 data class ChannelTab(val id: String, val title: String, val kind: ChannelKind = ChannelKind.SHELVES)
 
 @Serializable
-data class ChannelsResponse(val channels: List<ChannelTab> = emptyList())
+data class ChannelsResponse(
+    val channels: List<ChannelTab> = emptyList(),
+    /** Every tab, hidden ones too, for 设置 to offer; only 抖音 sends it (#753). */
+    val all: List<ChannelTab> = emptyList(),
+)
 
 @Serializable
 data class FilterOption(val value: String, val label: String)
+
+/** The Picks feed represents 全部 with an empty filter value, settings with ID 0. */
+val FilterOption.pickId: Int get() = value.ifEmpty { "0" }.toInt()
 
 @Serializable
 data class FilterGroup(val key: String, val label: String, val options: List<FilterOption> = emptyList())
@@ -235,6 +289,8 @@ data class Episode(
     val durationSec: Int = 0,
     val url: String = "",
     val extra: JsonObject = EmptyExtra,
+    /** Played through (红果 only, #773). */
+    val watched: Boolean = false,
 )
 
 @Serializable
@@ -255,6 +311,20 @@ object OptionalCardSerializer : KSerializer<MediaCard?> {
 }
 
 @Serializable
+data class PostRun(val text: String, val url: String = "")
+
+@Serializable
+data class PostBlock(
+    val kind: String,
+    val runs: List<PostRun> = emptyList(),
+    val imageIndex: Int = 0,
+    val ratio: Float = 0f,
+)
+
+@Serializable
+data class PostBody(val title: String = "", val blocks: List<PostBlock>, val images: List<String> = emptyList())
+
+@Serializable
 data class Detail(
     @Serializable(with = OptionalCardSerializer::class)
     val card: MediaCard? = null,
@@ -272,6 +342,7 @@ data class Detail(
     val collected: Boolean = false,
     val canFollow: Boolean = false,
     val followed: Boolean = false,
+    val postBody: PostBody? = null,
 )
 
 @Serializable
@@ -283,6 +354,11 @@ data class PlayRequest(
     val episodeId: String = "",
     val quality: String = "",
     val extra: JsonObject = EmptyExtra,
+    val audioQuality: String = "",
+    /** The language track of a dubbed YouTube video (an [PlaySession.audioTracks] id); "" is the original. */
+    val audioTrack: String = "",
+    /** Keeps the older live sessions playing beside this live one (a live grid); null is omitted. */
+    val keepLive: Boolean? = null,
 )
 
 enum class StreamType { HLS, DASH, PROGRESSIVE }
@@ -291,7 +367,13 @@ enum class StreamType { HLS, DASH, PROGRESSIVE }
 data class QualityOption(val id: String, val label: String = id, val active: Boolean = false)
 
 @Serializable
-data class RouteOption(val id: String, val name: String = id, val active: Boolean = false)
+data class RouteOption(
+    val id: String,
+    val name: String = id,
+    val active: Boolean = false,
+    /** An inactive route's list when the core sends it along, as Bili's 合集 beside 选集 (#699). */
+    val episodes: List<Episode> = emptyList(),
+)
 
 @Serializable
 enum class SubtitleFormat { @SerialName("vtt") VTT, @SerialName("srt") SRT }
@@ -327,7 +409,14 @@ data class PlayActions(
     val followed: Boolean = false,
     val likeCount: Long = 0,
     val commentCount: Long = 0,
+    val coined: Boolean = false,
+    val coinCount: Long = 0,
+    val favoriteCount: Long = 0,
+    val shareCount: Long = 0,
 )
+
+@Serializable
+data class Chapter(val title: String, val startSec: Int, val endSec: Int = 0, val cover: String = "")
 
 @Serializable
 data class PlaySession(
@@ -340,6 +429,8 @@ data class PlaySession(
     val authorId: String = "",
     val authorAvatar: String = "",
     val cover: String = "",
+    /** The uploader's description (Bili videos, #811). */
+    val description: String = "",
     val isLive: Boolean = false,
     val isVertical: Boolean = false,
     val aspectRatio: Float = 16f / 9f,
@@ -348,18 +439,24 @@ data class PlaySession(
     val streamType: String = "",
     val headers: Map<String, String> = emptyMap(),
     val audioUrl: String = "",
+    val volumeGain: Float = 1f,
     val durationSec: Int = 0,
     val resumePositionSec: Int = 0,
     val skipIntroSec: Int = 0,
     val skipOutroSec: Int = 0,
     val qualities: List<QualityOption> = emptyList(),
+    val audioQualities: List<QualityOption> = emptyList(),
+    /** A dubbed video's languages (YouTube), shown as 音轨 when there is more than one. */
+    val audioTracks: List<QualityOption> = emptyList(),
     val routes: List<RouteOption> = emptyList(),
     val episodes: List<Episode> = emptyList(),
     val currentEpisodeIndex: Int = 0,
+    val chapters: List<Chapter> = emptyList(),
     val subtitles: List<SubtitleTrack> = emptyList(),
     val danmaku: DanmakuInfo = DanmakuInfo(),
     val actions: PlayActions = PlayActions(),
     val nextCard: MediaCard? = null,
+    val videoCodec: String = "",
 ) {
     val streamKind: StreamType
         get() = when (streamType.lowercase()) {
@@ -393,11 +490,16 @@ data class ProgressReport(
     val finished: Boolean = false,
     val flush: Boolean = false,
     val card: MediaCard,
+    val episodeId: String = "",
 )
+
+internal val PlaySession.isDouyinShortVideo: Boolean
+    get() = source == Mode.DOUYIN && !isLive && episodes.size <= 1 && !id.startsWith("mix:")
 
 @Serializable
 enum class InteractAction {
     @SerialName("like") LIKE,
+    @SerialName("dislike") DISLIKE,
     @SerialName("collect") COLLECT,
     @SerialName("follow") FOLLOW,
     @SerialName("coin") COIN,
@@ -422,10 +524,161 @@ data class Comment(
     val timeText: String = "",
     val likeCount: Long = 0,
     val replyCount: Long = 0,
+    val replies: List<CommentReply> = emptyList(),
+    val images: List<String> = emptyList(),
+    val location: String = "",
+    val replyTo: String = "",
+    val score: String = "",
+    val liked: Boolean = false,
+    val pinned: Boolean = false,
+    val level: Int = 0,
+    val vip: Boolean = false,
+    val isAuthor: Boolean = false,
+    /** [text] split into runs drawn differently; empty when the text is plain. */
+    val segments: List<CommentSegment> = emptyList(),
+)
+
+/** A run of a comment's text: kind is "text", "emote" (drawn from [url]), "mention", "url" or "search". */
+@Serializable
+data class CommentSegment(val kind: String = "text", val text: String = "", val url: String = "", val size: Int = 0)
+
+@Serializable
+data class CommentReply(
+    val author: String = "",
+    val text: String = "",
+    val images: List<String> = emptyList(),
+    val id: String = "",
+    val avatar: String = "",
+    val replyTo: String = "",
+    val timeText: String = "",
+    val location: String = "",
+    val likeCount: Long = 0,
+    val liked: Boolean = false,
+    val segments: List<CommentSegment> = emptyList(),
 )
 
 @Serializable
-data class CommentPage(val items: List<Comment> = emptyList(), val nextCursor: String = "", val hasMore: Boolean = false)
+data class CommentPage(
+    val items: List<Comment> = emptyList(),
+    val nextCursor: String = "",
+    val hasMore: Boolean = false,
+    /** Whether `POST /modes/{mode}/comments` takes a comment here. */
+    val canPost: Boolean = false,
+    val total: Long = 0,
+)
+
+/** `POST /api/v1/modes/{mode}/comments`: a comment on [id], or with [replyId] a reply in that thread. */
+@Serializable
+data class CommentPostRequest(
+    val id: String,
+    val text: String,
+    val replyId: String? = null,
+    val replyToReplyId: String? = null,
+)
+
+/** `POST /api/v1/modes/{mode}/comments/like`: comment [commentId] under item [id]. */
+@Serializable
+data class CommentLikeRequest(val id: String, val commentId: String, val like: Boolean)
+
+@Serializable
+data class CommentLikeResult(val liked: Boolean = false)
+
+/** `GET /api/v1/modes/{mode}/emotes`: the comment emote panel's tabs. */
+@Serializable
+data class EmotePanel(val packages: List<EmotePackage> = emptyList())
+
+/** One tab; in a [text] tab (kaomoji) the emotes have no picture and go in as they read. */
+@Serializable
+data class EmotePackage(
+    val id: String = "",
+    val title: String = "",
+    val icon: String = "",
+    val text: Boolean = false,
+    val emotes: List<Emote> = emptyList(),
+)
+
+@Serializable
+data class Emote(val text: String = "", val url: String = "")
+
+/** `POST /api/v1/modes/{mode}/ai_search` for a plugin declaring `ai_search`. */
+@Serializable
+data class AISearchRequest(val prompt: String)
+
+@Serializable
+data class AISearchResponse(val answer: String = "", val items: List<MediaCard> = emptyList())
+
+/** One card of `GET /api/v1/plugins/market`; [state] is not_installed, installed or update_available. */
+@Serializable
+data class PluginMarketItem(
+    val id: String,
+    val label: String = id,
+    val description: String = "",
+    val author: String = "",
+    val version: String = "",
+    val installedVersion: String = "",
+    val state: String = "not_installed",
+    val group: String = "",
+    val accentColor: String = "",
+    val capabilities: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
+    val official: Boolean = false,
+    val iconUrl: String = "",
+)
+
+@Serializable
+data class PluginMarketResponse(val plugins: List<PluginMarketItem> = emptyList())
+
+/** `POST /api/v1/downloads`: one episode of a card at a quality, and the card shown while it saves. */
+@Serializable
+data class DownloadRequest(
+    val source: Mode,
+    val id: String,
+    val title: String = "",
+    val subtitle: String = "",
+    val author: String = "",
+    val cover: String = "",
+    val aspect: String = "",
+    val routeId: String = "",
+    val episodeIndex: Int = 0,
+    val episodeId: String = "",
+    val quality: String = "",
+    val audioQuality: String = "",
+)
+
+/**
+ * One offline download; the `download.updated` event carries the same shape. [status] is queued,
+ * downloading, completed, failed or canceled; [streamType] "progressive" is one file at [filePath],
+ * "hls" a local playlist the core serves at [fileUrl].
+ */
+@Serializable
+data class DownloadItem(
+    val jobId: String,
+    val source: Mode,
+    val id: String = "",
+    val title: String = "",
+    val subtitle: String = "",
+    val author: String = "",
+    val cover: String = "",
+    val aspect: String = "",
+    val episodeIndex: Int = 0,
+    val episodeId: String = "",
+    val quality: String = "",
+    val mediaType: String = "",
+    val streamType: String = "",
+    val status: String = "",
+    /** 0..1. */
+    val progress: Double = 0.0,
+    val bytesDone: Long = 0,
+    val bytesTotal: Long = 0,
+    val filePath: String = "",
+    val fileUrl: String = "",
+    val error: String = "",
+    val createdAt: String = "",
+    val updatedAt: String = "",
+)
+
+@Serializable
+data class DownloadsResponse(val items: List<DownloadItem> = emptyList())
 
 @Serializable
 data class SearchSection(
@@ -435,6 +688,9 @@ data class SearchSection(
     val items: List<MediaCard> = emptyList(),
     val error: String = "",
     val nextCursor: String = "",
+    val errorCode: String = "",
+    val localType3: List<String> = emptyList(),
+    val skippedType3: List<String> = emptyList(),
 ) {
     /** Stable key within a SearchResponse when a mode returns multiple categorized sections. */
     val sectionKey: String get() = if (kind.isEmpty()) source.id else "${source.id}:$kind"
@@ -461,6 +717,8 @@ data class DanmakuItem(
     val color: String = "",
     val mode: String = "",
     val size: Int = 25,
+    val user: String = "",
+    val badge: String = "",
 )
 
 /** The 1-based episode number a card carries (0 = none) as the 0-based index [PlayRequest] wants. */
@@ -510,14 +768,22 @@ data class SourceEntry(
     val userAgent: String = "",
     val active: Boolean = false,
     val fromSub: Boolean = false,
+    /** Disks only. */
+    val username: String = "",
+    val rootPath: String = "",
 )
 
+/** `POST /api/v1/tvbox/sources`; [type] picks a disk's protocol (openlist or webdav). */
 @Serializable
 data class AddSourceRequest(
     val kind: String,
     val name: String = "",
     val url: String,
     val userAgent: String = "",
+    val type: String = "",
+    val username: String = "",
+    val password: String = "",
+    val token: String = "",
 )
 
 @Serializable
@@ -534,8 +800,21 @@ data class TvboxSources(
     val lives: List<SourceEntry> = emptyList(),
     val activeSubId: String = "",
     val tmdbKey: String = "",
-    /** Type-3 (JAR) sites skipped because no desktop engine is paired. */
     val skippedType3: List<String> = emptyList(),
+    val localType3: List<String> = emptyList(),
+    /** The active subscription's sites once it is loaded. */
+    val sites: List<TvboxSiteSummary> = emptyList(),
+    val engineUrl: String = "",
+    val filterAds: Boolean = false,
+)
+
+@Serializable
+data class TvboxSiteSummary(
+    val key: String,
+    val name: String = key,
+    val type: String = "",
+    val searchable: Boolean = false,
+    val active: Boolean = false,
 )
 
 /** [id] is a playable MyTV id (`remote:<disk>` + path): play it as `PlayRequest(tvbox, id)`. */
@@ -590,7 +869,109 @@ data class ReadChapter(
 data class ReadProgress(val bookId: String, val itemId: String, val paragraph: Int)
 
 @Serializable
-data class AuthModeStatus(val signedIn: Boolean = false, val account: String = "", val needsLogin: Boolean = false)
+data class FanqieAudioTone(
+    val id: Long = 0L,
+    val title: String = "",
+    val displayName: String = "",
+    val description: String = "",
+    val badge: String = "",
+    val multiTone: Boolean = false,
+    val gender: Int = 0,
+) {
+    val label: String get() = displayName.ifBlank { title }.ifBlank { "音色 $id" }
+}
+
+@Serializable
+data class FanqieAudioTones(
+    val bookId: String = "",
+    val defaultToneId: Long = 0L,
+    val ttsStatus: String = "",
+    val tones: List<FanqieAudioTone> = emptyList(),
+)
+
+@Serializable
+data class FanqieAudioPlay(
+    val sessionId: String = "",
+    val bookId: String = "",
+    val itemId: String = "",
+    val toneId: Long = 0L,
+    val toneTitle: String = "",
+    val streamUrl: String = "",
+    val durationMs: Long = 0L,
+    val codec: String = "",
+    val bitrate: Int = 0,
+    val size: Long = 0L,
+    val expiresAt: String? = null,
+)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+data class FanqieAudioStreamRequest(
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val sessionId: String = "",
+    val bookId: String = "",
+    val itemId: String = "",
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val toneId: Long = 0L,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val taskId: String = "",
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val isLocalBook: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val blockReaderSentencePart: Boolean = false,
+)
+
+@Serializable
+data class FanqieAudioStreamSegment(
+    val partNo: Int = 0,
+    val sentenceIndex: Int = 0,
+    val durationMs: Long = 0L,
+    val predictDurationMs: Long = 0L,
+    val streamUrl: String = "",
+    val paraIndex: Int = 0,
+    val hasParaIndex: Boolean = false,
+    val startOffset: Int = 0,
+    val endOffset: Int = 0,
+    val text: String = "",
+)
+
+@Serializable
+data class FanqieAudioStream(
+    val sessionId: String = "",
+    val bookId: String = "",
+    val itemId: String = "",
+    val toneId: Long = 0L,
+    val toneTitle: String = "",
+    val offAudio: FanqieAudioPlay? = null,
+    val taskId: String = "",
+    val segments: List<FanqieAudioStreamSegment> = emptyList(),
+    val isEnd: Boolean = false,
+    val status: Int = 0,
+    val reqGapMs: Int = 0,
+    val predictDurationMs: Long = 0L,
+    val startSentenceIndex: Int = 0,
+    val notSupportAudioSync: Boolean = false,
+)
+
+@Serializable
+data class AuthModeStatus(
+    val signedIn: Boolean = false,
+    val account: String = "",
+    val needsLogin: Boolean = false,
+    /** The mode keeps several logins (`/auth/{mode}/accounts`); a QR login while signed in adds one. */
+    val multiAccount: Boolean = false,
+    val canQr: Boolean = false,
+    /** Whether `POST /auth/{mode}/import` takes cookies. */
+    val canImport: Boolean = false,
+)
+
+/** One login a mode keeps (`GET /auth/{mode}/accounts`). */
+@Serializable
+data class SavedAccount(
+    val id: String,
+    val name: String = "",
+    val handle: String = "",
+    val avatar: String = "",
+    val active: Boolean = false,
+)
+
+@Serializable
+data class AccountsResponse(val accounts: List<SavedAccount> = emptyList())
 
 @Serializable
 data class AuthStatus(val modes: Map<String, AuthModeStatus> = emptyMap())
@@ -631,6 +1012,13 @@ enum class VideoScaleMode(val id: String, val label: String) {
     }
 }
 
+/** Which tap pauses phone playback (internal/core TapToPause); the other tap shows or hides the controls. */
+@Serializable
+enum class TapToPause(val label: String) {
+    @SerialName("double") DOUBLE("双击暂停"),
+    @SerialName("single") SINGLE("单击暂停"),
+}
+
 /**
  * TV settings (internal/core Settings). `PUT /api/v1/settings` replaces the whole object, so every
  * field the core has must round-trip here, including ones the TV never edits ([theme], [danmakuBlock]).
@@ -642,29 +1030,46 @@ data class TvSettings(
     val shortVideoScale: VideoScaleMode = VideoScaleMode.FIT_CENTER,
     val proxyUrl: String = "",
     val tvboxUseProxy: Boolean = false,
+    val tvboxLocalT3: Boolean = false,
     val skipLive: Boolean = false,
-    val hideDouyinPicks: Boolean = false,
+    /** 抖音 tabs, by channel id, left out of its top bar; one always stays (#753). */
+    val hiddenDouyinChannels: List<String> = emptyList(),
+    val hiddenDouyinPickTabs: List<Int> = emptyList(),
+    val douyinPickTabs: List<FilterOption> = emptyList(),
+    /** 抖音's search shows no 热搜 (#753). */
+    val hideDouyinHot: Boolean = false,
     @SerialName("autoNext") val autoplayNext: Boolean = true,
     @SerialName("danmaku") val danmakuEnabled: Boolean = true,
     val danmakuDensity: Float = 0.6f,
     @SerialName("danmakuSize") val danmakuFontScale: Float = 1.0f,
     val danmakuOpacity: Float = 0.85f,
     val danmakuArea: Float = 0.35f,
+    /** Most rows danmaku use inside [danmakuArea]; 0 fills the area (#748). */
+    val danmakuLines: Int = 0,
     val danmakuBlock: List<String> = emptyList(),
     @SerialName("subtitles") val subtitlesEnabled: Boolean = true,
     @SerialName("subtitleBilingual") val subtitlesBilingual: Boolean = true,
     @SerialName("subtitleSize") val subtitleFontScale: Float = 1.0f,
     val skipIntroOutro: Boolean = true,
+    val loudnessNorm: Boolean = true,
+    val defaultSpeed: Float = 1f,
     val tiktokRegion: String = "US",
     val defaultMode: Mode = Mode.TVBOX,
     /** The definition Douyin and TikTok videos play in unless picked in the player; "" is 智能. */
     val preferredQuality: String = "",
+    val hongguoResolution: Int = 0,
+    /** The height YouTube videos start at, or the highest below it; 0 is 自动. */
+    val youtubeQuality: Int = 0,
+    val biliAudioQuality: String = "",
     /** Platforms hidden by the user; always leaves at least one platform visible. */
     val hiddenModes: List<Mode> = emptyList(),
     /** When true, future platforms not yet in [knownModes] default to hidden. */
     val newModesDisabled: Boolean = false,
     /** Platforms this installation has already seen, paired with [newModesDisabled]. */
     val knownModes: List<Mode> = emptyList(),
+    val tapToPause: TapToPause = TapToPause.DOUBLE,
+    /** A phone video keeps playing its sound after the app leaves the screen, with a media notification. */
+    val backgroundPlayback: Boolean = false,
 )
 
 @Serializable
@@ -743,6 +1148,10 @@ data class CompanionStatus(
     val saved: List<SavedCompanion> = emptyList(),
 )
 
+/** `POST /api/v1/companion/sync`: how many config files and history rows came over. */
+@Serializable
+data class CompanionSyncResult(val files: Int = 0, val history: Int = 0)
+
 @Serializable
 data class ActivateCompanionRequest(val peerId: String)
 
@@ -756,11 +1165,48 @@ data class ActivateCompanionResult(
     val lastSyncAt: String = "",
 )
 
+/** `GET/PUT /api/v1/webdav`: the WebDAV folder logins trade through (#779), secrets told only as set. */
+@Serializable
+data class WebDavView(
+    val url: String = "",
+    val dir: String = "",
+    val user: String = "",
+    val passwordSet: Boolean = false,
+    val passphraseSet: Boolean = false,
+)
+
+/** `PUT /api/v1/webdav`: the fields to change; null leaves one as it is. */
+@Serializable
+data class WebDavPatch(
+    val url: String? = null,
+    val dir: String? = null,
+    val user: String? = null,
+    val password: String? = null,
+    val passphrase: String? = null,
+)
+
+/** `POST /api/v1/webdav/upload` and `/restore`: the login files the folder holds, or this device took in. */
+@Serializable
+data class WebDavResult(val logins: Int = 0)
+
 @Serializable
 data class ProxyUpdate(val proxyUrl: String)
 
 @Serializable
-data class ErrorDetail(val code: String = "", val message: String = "", val action: ErrorAction = ErrorAction.NONE)
+data class ErrorDetail(
+    val code: String = "",
+    val message: String = "",
+    val action: ErrorAction = ErrorAction.NONE,
+    /** With code `need_verify`: a verification this device can show itself (#761). */
+    val verify: VerifyChallenge? = null,
+)
+
+/**
+ * A read the platform held back for its verification (internal/core/errors.go VerifyChallenge): show [pageUrl],
+ * fetch [probeUrl] from it until the answer is no longer held back, then `POST /auth/{mode}/verified` and retry.
+ */
+@Serializable
+data class VerifyChallenge(val pageUrl: String = "", val probeUrl: String = "")
 
 @Serializable
 data class ErrorBody(val error: ErrorDetail = ErrorDetail())
@@ -794,4 +1240,15 @@ data class CoreEndpoint(
     val remoteWebUrl: String = "",
     val token: String = "",
     val error: String = "",
+)
+
+/** Latest Android/TV diagnostic text shared over the LAN QR export page. */
+@Serializable
+data class DiagnosticsSnapshot(
+    val report: String = "",
+    val version: String = "",
+    val platform: String = "",
+    val osDetail: String = "",
+    val mode: String = "",
+    val updatedAt: Long = 0,
 )

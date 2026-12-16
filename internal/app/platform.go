@@ -73,7 +73,8 @@ func regionDefaultLang(region string) string {
 // "" auto-detects the system proxy (internal/netproxy).
 func (a *app) applyProxySetting(raw string) error {
 	trimmed := strings.TrimSpace(raw)
-	if _, err := tiktok.ParseProxy(trimmed); err != nil {
+	upstream, err := tiktok.ParseProxy(trimmed)
+	if err != nil {
 		return err
 	}
 	if a.tt != nil {
@@ -103,6 +104,9 @@ func (a *app) applyProxySetting(raw string) error {
 			p.proxyURL = trimmed
 			p.initImages(a)
 		}
+	}
+	if a.proxyURL != trimmed {
+		a.changeWebProxy(upstream)
 	}
 	a.proxyURL = trimmed
 	a.proxyDraft = trimmed
@@ -535,8 +539,8 @@ func (a *app) swapVideoState(toTikTok bool) {
 			a.signedIn = a.dySnap.signedIn
 			a.mine = a.dySnap.mine
 			a.mineTab = a.dySnap.mineTab
-		} else if a.home != nil {
-			a.pages = []*page{a.home}
+		} else if r := a.launchRoot(); r != nil {
+			a.pages = []*page{r}
 			a.stacks = map[*page][]*page{}
 		}
 	}
