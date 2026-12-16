@@ -2,6 +2,7 @@ declare const host: {
   config(): { baseUrl: string };
   nowMillis(): number;
   randomHex(bytes: number): string;
+  sha256Hex(text: string): string;
   kvGet(key: string): string | undefined;
   kvSet(key: string, value: string | null): void;
 };
@@ -129,18 +130,28 @@ function accountFromPage(user: any) {
 export async function authStatus() {
   const check = host.randomHex(12);
   host.kvSet("accountCheck", check);
-  for (const key of ["feed", "firstPage", "recent", "pending"]) host.kvSet(key, null);
-  const html = await page(site + "/zh");
-  const state = pageState(html);
-  const account = accountFromPage(state?.user);
-  // Discovery and account status are in the very same response. Hand only
-  // the cards to the next home load, never HTML or a cached login verdict.
-  const cards = feedCards(html, "feed", state);
-  if (check !== host.kvGet("accountCheck")) throw new Error("账号状态已更新");
-  if (cards.length) {
-    host.kvSet("firstPage", JSON.stringify({cards, check, base: host.config().baseUrl, until: host.nowMillis() + 15000}));
+  for (const key of ["firstPage", "recent", "pending"]) host.kvSet(key, null);
+  try {
+    const html = await page(site + "/zh");
+    const state = pageState(html);
+    const account = accountFromPage(state?.user);
+    const owner = account.user_id ? host.sha256Hex(account.user_id) : "guest";
+    const saved = JSON.parse(host.kvGet("feed") || "null");
+    // A cancelled login leaves the visible feed in place. Resume deduplication
+    // only after the current request confirms the same viewer.
+    const previous = saved?.owner === owner ? saved.cards : [];
+    const cards = previous.length ? [] : feedCards(html, "feed", state);
+    const feed = JSON.stringify({owner, check, cards: previous});
+    if (check !== host.kvGet("accountCheck")) throw new Error("账号状态已更新");
+    host.kvSet("feed", feed);
+    if (cards.length) {
+      host.kvSet("firstPage", JSON.stringify({cards, check, base: host.config().baseUrl, until: host.nowMillis() + 15000}));
+    }
+    return account;
+  } catch (err) {
+    if (check === host.kvGet("accountCheck")) host.kvSet("feed", null);
+    throw err;
   }
-  return account;
 }
 
 function feedCards(html: string, section: "feed" | "search", state = pageState(html)): Card[] {
@@ -172,9 +183,9 @@ function feedCards(html: string, section: "feed" | "search", state = pageState(h
   return cards;
 }
 
-function savedFeed(): Card[] {
+function savedFeed(): {owner?: string; cards: Card[]} {
   const saved = JSON.parse(host.kvGet("feed") || "null");
-  return saved && saved.check === host.kvGet("accountCheck") ? saved.cards : [];
+  return saved && saved.check === host.kvGet("accountCheck") ? saved : {cards: []};
 }
 
 async function discovery(append = false): Promise<Card[]> {
@@ -187,15 +198,17 @@ async function discovery(append = false): Promise<Card[]> {
   if (!cards.length) throw new Error("小红书暂未提供可浏览的发现内容");
   // The public page rotates recommendations without a server-side cursor.
   // Compare note IDs, since links to the same post can have different queries.
-  const previous = append ? savedFeed() : [];
+  const saved = savedFeed();
+  const previous = append ? saved.cards : [];
   const seen = new Set(previous.map(c => c.work_id));
   const fresh = cards.filter(card => {
     if (seen.has(card.work_id)) return false;
     seen.add(card.work_id);
     return true;
   });
-  if (fresh.length && check === host.kvGet("accountCheck")) {
-    host.kvSet("feed", JSON.stringify({check, cards: previous.concat(fresh).slice(-350)}));
+  if (check !== host.kvGet("accountCheck")) throw new Error("账号状态已更新");
+  if (fresh.length) {
+    host.kvSet("feed", JSON.stringify({owner: saved.owner, check, cards: previous.concat(fresh).slice(-350)}));
   }
   return fresh;
 }
@@ -223,6 +236,7 @@ function videoURL(note: any, meta: Record<string,string[]>): string {
   // Some responses group renditions under opaque names. Prefer a complete
   // MP4, then resolution. A single media segment is not a playable video.
   const stream = note?.video?.media?.stream ?? note?.video?.stream;
+  const segment = /\.m4s$/i;
   let best = "", bestRank = -1, bestPixels = 0;
   for (const lines of Object.values(stream || {})) {
     if (!Array.isArray(lines)) continue;
@@ -230,8 +244,10 @@ function videoURL(note: any, meta: Record<string,string[]>): string {
       const backups = line?.backupUrls ?? line?.backup_urls;
       for (const raw of [line?.masterUrl, line?.master_url, ...(Array.isArray(backups) ? backups : [])]) {
         const url = mediaURL(raw);
-        if (!url || /\.m4s(?:$|[?#])/i.test(url)) continue;
-        const rank = line.format === "mp4" || /\.mp4(?:$|[?#])/i.test(url) ? 1 : 0;
+        if (!url) continue;
+        const path = new URL(url).pathname;
+        if (segment.test(path)) continue;
+        const rank = line.format === "mp4" || /\.mp4$/i.test(path) ? 1 : 0;
         const pixels = Number(line.width) * Number(line.height) || 0;
         if (rank > bestRank || (rank === bestRank && pixels > bestPixels)) {
           best = url;
@@ -249,7 +265,10 @@ function videoURL(note: any, meta: Record<string,string[]>): string {
   };
   for (const key of ["og:video:secure_url", "og:video:url", "og:video"]) {
     const url = mediaURL(tag(key));
-    if (url && (/\.(mp4|m3u8)(?:$|[?#])/i.test(url) || tag("og:video:type") === "video/mp4")) return url;
+    if (!url) continue;
+    const path = new URL(url).pathname;
+    if (segment.test(path)) continue;
+    if (/\.(mp4|m3u8)$/i.test(path) || tag("og:video:type") === "video/mp4") return url;
   }
   return "";
 }
@@ -359,7 +378,7 @@ export async function browseCatalog(query: {query?: string; page?: number; limit
   }
   // Public search sometimes returns only a shell. Still allow filtering the visible feed.
   if (!hits.length) {
-    const cards = savedFeed();
+    const cards = savedFeed().cards;
     const feed = cards.length ? cards : await discovery();
     hits = feed.filter(c => (c.title + " " + c.remarks).toLowerCase().includes(needle));
   }
@@ -375,7 +394,7 @@ export async function detail(id: string) {
 
 export async function episodes(id: string, offset: number, limit: number) {
   if (!noteURL(id)) throw new Error("无效的笔记链接");
-  const card = savedFeed().find(c => c.id === id && c.playable) ?? (await readNote(id)).card;
+  const card = savedFeed().cards.find(c => c.id === id && c.playable) ?? (await readNote(id)).card;
   const entries = card.content_kind === "video" ? [{id, token: id, number: 1, title: card.title || "视频"}] : [];
   return {episodes: entries.slice(offset, offset + limit), offset, limit, total_count: entries.length, has_more: false};
 }
@@ -383,6 +402,6 @@ export async function episodes(id: string, offset: number, limit: number) {
 export async function resolvePlayable(id: string) {
   const {card, video} = await readNote(id);
   if (!video) throw new Error("这条笔记暂未提供可播放的视频地址");
-  return {stream_url: video, url_kind: /\.m3u8(?:$|[?#])/.test(video) ? "m3u8" : "mp4",
+  return {stream_url: video, url_kind: /\.m3u8$/i.test(new URL(video).pathname) ? "m3u8" : "mp4",
     display_name: card.title, episode_id: id, episode_token: id, provider_id: "xiaohongshu"};
 }
