@@ -63,6 +63,11 @@ function noteImages(note: any): any[] {
   return Array.isArray(items) ? items : [];
 }
 
+function imageDimension(value: unknown): number {
+  const pixels = Math.round(Number(value));
+  return pixels > 0 && pixels <= 0x7fffffff ? pixels : 0;
+}
+
 // Parse inert page data once. Never execute page JavaScript. Keep quoted
 // text intact when normalizing the site's serialized empty values.
 function pageState(html: string) {
@@ -158,11 +163,11 @@ function feedCards(html: string, section: "feed" | "search", state = pageState(h
     const workID = row?.id || note?.noteId || note?.note_id;
     const id = links.get(workID);
     if (!id || !note) continue;
-    const playable = note.type === "video";
+    const {content_kind, playable} = noteMedia(note);
     const author = note.user?.nickName || note.user?.nickname || "";
     cards.push({id, work_id: workID, title: note.displayTitle || note.display_title || note.title || author || "小红书笔记",
       remarks: author, poster_url: photoURL(note.cover) || photoURL(noteImages(note)[0]),
-      content_kind: playable ? "video" : "gallery", playable});
+      content_kind, playable});
   }
   return cards;
 }
@@ -238,11 +243,22 @@ function videoURL(note: any, meta: Record<string,string[]>): string {
     }
   }
   if (best) return best;
+  const tag = (key: string) => {
+    const value = meta[key] ?? note[key];
+    return Array.isArray(value) ? value[0] : value;
+  };
   for (const key of ["og:video:secure_url", "og:video:url", "og:video"]) {
-    const url = mediaURL(meta[key]?.[0]);
-    if (url && (/\.(mp4|m3u8)(?:$|[?#])/.test(url) || meta["og:video:type"]?.[0] === "video/mp4")) return url;
+    const url = mediaURL(tag(key));
+    if (url && (/\.(mp4|m3u8)(?:$|[?#])/i.test(url) || tag("og:video:type") === "video/mp4")) return url;
   }
   return "";
+}
+
+function noteMedia(note: any, meta: Record<string,string[]> = {}) {
+  const video = videoURL(note, meta);
+  const playable = note.type === "video" || !!video;
+  const content_kind: Card["content_kind"] = playable ? "video" : "gallery";
+  return {video, content_kind, playable};
 }
 
 // Only use the requested entry. A recommendation, preview or error page
@@ -259,13 +275,13 @@ function selectNote(body: string, url: URL) {
   return {note, meta: metadata(body)};
 }
 
-// Detail and playback run on separate JS workers. Share only one parsed
-// result for a short time. A cancelled worker cannot leave a permanent lock.
+// Detail and playback share the last parsed note across JS workers.
 async function readNote(id: string) {
   const url = noteURL(id);
   if (!url) throw new Error("请输入有效的 RedNote 笔记链接");
   const check = host.kvGet("accountCheck");
   const key = JSON.stringify([url, check]);
+  // After six seconds a waiter can retry the fetch if the original worker never cleared its slot.
   const until = host.nowMillis() + 6000;
   for (;;) {
     if (host.kvGet("accountCheck") !== check) throw new Error("账号状态已更新");
@@ -301,13 +317,12 @@ async function readNote(id: string) {
 async function loadNote(url: string) {
   const html = await page(url);
   const {note, meta} = selectNote(html, new URL(url));
-  const video = videoURL(note, meta);
-  const playable = note?.type === "video" || !!video;
+  const {video, content_kind, playable} = noteMedia(note, meta);
   const images = [];
   if (!playable) {
     for (const item of noteImages(note)) {
       const src = photoURL(item);
-      if (src) images.push({url: src, width: Number(item.width) || 0, height: Number(item.height) || 0});
+      if (src) images.push({url: src, width: imageDimension(item.width), height: imageDimension(item.height)});
     }
     // A social preview can be a cropped cover or even the site's logo.
     // Only count the ordered images returned for the selected note.
@@ -318,7 +333,7 @@ async function loadNote(url: string) {
     title: note?.title || meta["og:title"]?.[0]?.replace(/\s*[-|]\s*(小红书|rednote)\s*$/i, "") || "小红书笔记",
     remarks: note?.user?.nickname || note?.user?.nickName || meta.author?.[0] || "",
     poster_url: images[0]?.url || photoURL(noteImages(note)[0]) || photoURL({url: meta["og:image"]?.[0]}),
-    content_kind: playable ? "video" : "gallery", playable
+    content_kind, playable
   };
   const description = note?.desc || meta["og:description"]?.[0] || meta.description?.[0] || "";
   return {card, description, images, video};
@@ -360,7 +375,7 @@ export async function detail(id: string) {
 
 export async function episodes(id: string, offset: number, limit: number) {
   if (!noteURL(id)) throw new Error("无效的笔记链接");
-  const card = savedFeed().find(c => c.id === id) ?? (await readNote(id)).card;
+  const card = savedFeed().find(c => c.id === id && c.playable) ?? (await readNote(id)).card;
   const entries = card.content_kind === "video" ? [{id, token: id, number: 1, title: card.title || "视频"}] : [];
   return {episodes: entries.slice(offset, offset + limit), offset, limit, total_count: entries.length, has_more: false};
 }
